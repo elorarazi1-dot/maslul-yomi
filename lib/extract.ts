@@ -1,6 +1,7 @@
 import { MISSING_VISION_MESSAGE } from "@/lib/camera-capture";
 import { parseModelStops } from "@/lib/model-json";
 import { parseStopSheet } from "@/lib/parser";
+import { parsePlaceList } from "@/lib/place-list";
 import { configuredVision, geminiKey, type VisionName } from "@/lib/providers";
 import type { StopDraft } from "@/lib/types";
 
@@ -13,7 +14,7 @@ Rules:
 - A side column or margin of printed clock times is a schedule. IGNORE those times completely. Do not copy them into any field.
 - Any free-text or handwritten note about a stop goes into "note" VERBATIM, in the original Hebrew.
 - Keep time words inside the note when they were written as a note, for example "רק אחרי 12:00", "עד 10:00", "בבוקר", "בסוף היום". Do not invent a separate time field.
-- "address" is a full navigable Israeli address: street, number when visible, and city. Hebrew.
+- "address" is a full navigable Israeli address: street, number when visible, and city. Hebrew. When the sheet only gives a place name (a base, factory, park, moshav), put that place name in "address" as written.
 - "name" is the customer or business. "contact" is a person to call, when one is written. "phone" is the phone as written.
 - Do not invent stops. Skip unreadable lines.`;
 
@@ -64,9 +65,9 @@ export async function extractStops(input: {
 }
 
 function heuristic(text: string): { stops: StopDraft[]; extractor: "heuristic" } {
-  const stops = parseStopSheet(text);
+  const stops = parsePlaceList(text) ?? parseStopSheet(text);
   if (stops.length === 0) {
-    throw new Error("לא נמצאו תחנות בטקסט. כתבו כל עצירה בשורה או בפסקה, עם כתובת ועיר.");
+    throw new Error("לא נמצאו תחנות בטקסט. כתבו כל מקום או כתובת בשורה נפרדת.");
   }
   return { stops, extractor: "heuristic" };
 }

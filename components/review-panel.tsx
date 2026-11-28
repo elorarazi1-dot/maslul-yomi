@@ -30,7 +30,7 @@ export function ReviewPanel({
   const [pinFor, setPinFor] = useState<string | null>(null);
   const [pin, setPin] = useState<LatLng | null>(null);
   const [pinError, setPinError] = useState("");
-  const problems = review.stops.filter((stop) => stop.geoStatus !== "ok").length;
+  const problems = review.stops.filter((stop) => stop.geoStatus !== "ok" || stop.lowConfidence).length;
 
   function updateStop(id: string, patch: Partial<StopLocation>) {
     onChange({
@@ -58,6 +58,8 @@ export function ReviewPanel({
       lng: result.data.lng,
       geoStatus: result.data.status,
       geoLabel: result.data.label,
+      lowConfidence: result.data.lowConfidence,
+      geoNote: result.data.note,
       candidates: result.data.candidates,
     });
   }
@@ -95,7 +97,7 @@ export function ReviewPanel({
       });
       return;
     }
-    updateStop(id, { lat: candidate.lat, lng: candidate.lng, geoStatus: "ok", geoLabel: candidate.label });
+    updateStop(id, { lat: candidate.lat, lng: candidate.lng, geoStatus: "ok", geoLabel: candidate.label, lowConfidence: false, geoNote: undefined });
   }
 
   function applyPin() {
@@ -125,7 +127,7 @@ export function ReviewPanel({
       ))}
       {problems > 0 ? (
         <p className="mt-3 rounded-xl bg-warn-bg px-3 py-2 text-sm font-medium text-warn">
-          {problems === 1 ? "תחנה אחת בלי מיקום ודאי." : `${problems} תחנות בלי מיקום ודאי.`} תקנו את הכתובת, בחרו מועמד, או סמנו על המפה.
+          {problems === 1 ? "תחנה אחת בלי מיקום ודאי." : `${problems} תחנות בלי מיקום ודאי.`} אשרו את המיקום, תקנו את הכתובת, בחרו מועמד, או סמנו על המפה.
         </p>
       ) : null}
 
@@ -148,16 +150,20 @@ export function ReviewPanel({
               </Button>
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="שם" value={stop.name} onChange={(name) => updateStop(stop.id, { name })} />
-              <Field label="טלפון" value={stop.phone} onChange={(phone) => updateStop(stop.id, { phone })} dir="ltr" />
               <div className="sm:col-span-2">
                 <Field
-                  label="כתובת"
+                  label="מקום או כתובת"
                   value={stop.address}
                   onChange={(address) => updateStop(stop.id, { address })}
                   onBlur={() => geocodeStop({ ...stop })}
                 />
               </div>
+            </div>
+            <details className="mt-3" open={hasExtraDetails(stop)}>
+              <summary className="cursor-pointer text-sm text-muted">פרטים נוספים (לא חובה)</summary>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <Field label="שם" value={stop.name} onChange={(name) => updateStop(stop.id, { name })} />
+              <Field label="טלפון" value={stop.phone} onChange={(phone) => updateStop(stop.id, { phone })} dir="ltr" />
               <Field label="איש קשר" value={stop.contact} onChange={(contact) => updateStop(stop.id, { contact })} />
               <div>
                 <Label>אילוץ מההערה</Label>
@@ -208,7 +214,8 @@ export function ReviewPanel({
                   }}
                 />
               </div>
-            </div>
+              </div>
+            </details>
             <GeoStatus stop={stop} onPick={(candidate) => choose(stop.id, candidate)} onPin={() => openPin(stop.id)} onRetry={() => geocodeStop(stop)} />
           </article>
         ))}
@@ -322,6 +329,10 @@ function PlaceCard({
   );
 }
 
+function hasExtraDetails(stop: StopLocation): boolean {
+  return Boolean(stop.name || stop.phone || stop.contact || stop.note || stop.when || stop.window?.from || stop.window?.to);
+}
+
 function Field({
   label,
   value,
@@ -357,8 +368,13 @@ function GeoStatus({
   return (
     <div className="mt-3">
       <StatusLine status={stop.geoStatus} label={stop.geoLabel} />
-      <CandidateList candidates={stop.candidates} onPick={onPick} />
-      {stop.geoStatus !== "ok" ? (
+      {stop.lowConfidence && stop.geoStatus === "ok" ? (
+        <p className="mt-2 text-sm font-medium text-warn">
+          {stop.geoNote || "המיקום משוער."} אשרו את המיקום, או בחרו אחר מהרשימה, או סמנו על המפה.
+        </p>
+      ) : null}
+      <CandidateList candidates={stop.candidates} onPick={onPick} always={stop.lowConfidence} />
+      {stop.geoStatus !== "ok" || stop.lowConfidence ? (
         <div className="mt-2 flex flex-wrap gap-2">
           <Button type="button" variant="outline" onClick={onRetry}>
             חפשו שוב
@@ -382,11 +398,13 @@ function StatusLine({ status, label }: { status: string; label?: string }) {
 function CandidateList({
   candidates,
   onPick,
+  always,
 }: {
   candidates: GeoCandidate[];
   onPick: (candidate: GeoCandidate) => void;
+  always?: boolean;
 }) {
-  if (candidates.length < 2) return null;
+  if (candidates.length < (always ? 1 : 2)) return null;
   return (
     <div className="mt-2 flex flex-col gap-2">
       {candidates.map((candidate) => (

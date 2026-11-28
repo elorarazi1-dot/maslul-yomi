@@ -32,6 +32,9 @@ export interface StopLocation extends StopDraft {
   lng: number | null;
   geoStatus: GeoStatus;
   geoLabel?: string;
+  /** True when the match is a best guess the user should confirm. */
+  lowConfidence?: boolean;
+  geoNote?: string;
   candidates: GeoCandidate[];
 }
 

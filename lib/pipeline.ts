@@ -36,6 +36,8 @@ export async function locateStops(
         lng: geo?.lng ?? null,
         geoStatus: geo?.status ?? "missing",
         geoLabel: geo?.label,
+        lowConfidence: geo?.lowConfidence,
+        geoNote: geo?.note,
         candidates: geo?.candidates ?? [],
       };
     }),
