@@ -1,0 +1,271 @@
+import { geminiKey, type VisionName } from "@/lib/providers";
+
+/**
+ * Photo reading with automatic retries and model fallback.
+ * Every failure is turned into a VisionError with a Hebrew message the UI can show as is.
+ */
+
+export type VisionErrorKind = "busy" | "quota" | "key" | "bad_image" | "timeout" | "empty" | "unknown";
+
+const MESSAGES: Record<VisionErrorKind, string> = {
+  busy: "שירות הזיהוי עמוס כרגע. ניסינו כמה פעמים וכמה מודלים בלי הצלחה. נסו שוב בעוד דקה, או הדביקו את הרשימה כטקסט.",
+  quota: "מכסת הזיהוי החינמית נגמרה כרגע. נסו שוב בעוד כמה דקות, או הדביקו את הרשימה כטקסט.",
+  key: "מפתח הזיהוי (GEMINI_API_KEY) לא תקין או חסום. בדקו אותו ב-Render תחת Environment, או הדביקו את הרשימה כטקסט.",
+  bad_image: "לא הצלחנו לקרוא את התמונה. צלמו שוב מקרוב ובאור טוב, או שמרו אותה כ-JPG, או הדביקו את הרשימה כטקסט.",
+  timeout: "הזיהוי לקח יותר מדי זמן. נסו שוב, או הדביקו את הרשימה כטקסט.",
+  empty: "לא זיהינו תחנות בתמונה. צלמו שוב מקרוב כשכל הדף בפריים, או הדביקו את הרשימה כטקסט.",
+  unknown: "הזיהוי נכשל מסיבה לא צפויה. נסו שוב, או הדביקו את הרשימה כטקסט.",
+};
+
+const HTTP_STATUS: Record<VisionErrorKind, number> = {
+  busy: 503,
+  quota: 429,
+  key: 502,
+  bad_image: 422,
+  timeout: 504,
+  empty: 422,
+  unknown: 502,
+};
+
+export class VisionError extends Error {
+  readonly kind: VisionErrorKind;
+  readonly httpStatus: number;
+  constructor(kind: VisionErrorKind, detail?: string) {
+    super(MESSAGES[kind]);
+    this.kind = kind;
+    this.httpStatus = HTTP_STATUS[kind];
+    this.name = "VisionError";
+    if (detail) console.error(`vision ${kind}: ${detail}`);
+  }
+}
+
+export function classifyStatus(status: number, body: string): VisionErrorKind {
+  if (status === 429) return "quota";
+  if (status === 401 || status === 403) return "key";
+  if (status === 400 && /api key|API_KEY|key not valid|expired/i.test(body)) return "key";
+  if (status === 400 || status === 413 || status === 415) return "bad_image";
+  if (status === 408 || status === 504) return "timeout";
+  if (status >= 500) return "busy";
+  return "unknown";
+}
+
+/** Higher number wins when several models failed for different reasons. */
+const SEVERITY: Record<VisionErrorKind, number> = {
+  key: 6,
+  quota: 5,
+  busy: 4,
+  timeout: 3,
+  bad_image: 2,
+  unknown: 1,
+  empty: 0,
+};
+
+const RETRYABLE = new Set<VisionErrorKind>(["busy", "timeout"]);
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export interface VisionImage {
+  base64: string;
+  mediaType: string;
+}
+
+interface Attempt {
+  label: string;
+  run: (signal: AbortSignal) => Promise<string>;
+}
+
+/** Try each attempt in order. Busy/timeouts are retried once with a pause before moving to the next one. */
+export async function runWithFallback(attempts: Attempt[], options?: { budgetMs?: number; pauseMs?: number }): Promise<string> {
+  const deadline = Date.now() + (options?.budgetMs ?? 80_000);
+  const pause = options?.pauseMs ?? 1500;
+  let worst: VisionErrorKind = "unknown";
+  let seen = false;
+  for (const attempt of attempts) {
+    for (let tries = 0; tries < 2; tries += 1) {
+      const left = deadline - Date.now();
+      if (left < 3000) break;
+      try {
+        return await attempt.run(AbortSignal.timeout(Math.min(30_000, left)));
+      } catch (error) {
+        const kind = errorKind(error);
+        console.error(`vision attempt ${attempt.label} try ${tries + 1} failed: ${kind}`);
+        if (!seen || SEVERITY[kind] > SEVERITY[worst]) worst = kind;
+        seen = true;
+        if (kind === "key") throw new VisionError("key");
+        if (!RETRYABLE.has(kind) || tries === 1) break;
+        await sleep(pause * (tries + 1));
+      }
+    }
+  }
+  throw new VisionError(seen ? worst : "timeout");
+}
+
+class AttemptError extends Error {
+  constructor(readonly kind: VisionErrorKind) {
+    super(kind);
+  }
+}
+
+function errorKind(error: unknown): VisionErrorKind {
+  if (error instanceof AttemptError) return error.kind;
+  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) return "timeout";
+  return "busy";
+}
+
+async function check(response: Response, label: string): Promise<void> {
+  if (response.ok) return;
+  const body = (await response.text().catch(() => "")).slice(0, 300).replace(/\s+/g, " ");
+  const kind = classifyStatus(response.status, body);
+  console.error(`vision provider error ${label} ${response.status} ${kind} ${body.replace(/AIza[\w-]+|sk-[\w-]+/g, "[redacted]")}`);
+  throw new AttemptError(kind);
+}
+
+// ---------- Gemini ----------
+
+const FALLBACK_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-flash-lite-latest"];
+let modelCache: { at: number; names: string[] } | null = null;
+
+/** Stable (non-preview) flash models the key can use, newest first, flash before flash-lite. */
+export function rankGeminiModels(available: string[]): string[] {
+  const parsed = available
+    .map((name) => name.replace(/^models\//, ""))
+    .map((name) => ({ name, match: /^gemini-(\d+(?:\.\d+)?)-flash(-lite)?$/.exec(name) }))
+    .filter((item): item is { name: string; match: RegExpExecArray } => item.match != null)
+    .map((item) => ({ name: item.name, version: Number(item.match[1]), lite: Boolean(item.match[2]) }));
+  parsed.sort((a, b) => b.version - a.version || Number(a.lite) - Number(b.lite));
+  return parsed.map((item) => item.name);
+}
+
+export function resetGeminiModelCache(): void {
+  modelCache = null;
+}
+
+export async function listGeminiModels(): Promise<string[]> {
+  if (modelCache && Date.now() - modelCache.at < 3_600_000) return modelCache.names;
+  const response = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {
+    headers: { "x-goog-api-key": geminiKey() },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error(`models ${response.status}`);
+  const data = (await response.json()) as { models?: { name: string; supportedGenerationMethods?: string[] }[] };
+  const names = (data.models ?? [])
+    .filter((model) => model.supportedGenerationMethods?.includes("generateContent"))
+    .map((model) => model.name.replace(/^models\//, ""));
+  modelCache = { at: Date.now(), names };
+  return names;
+}
+
+export async function geminiModelChain(): Promise<string[]> {
+  const configured = process.env.GEMINI_MODEL?.trim();
+  let chain: string[];
+  try {
+    const available = await listGeminiModels();
+    const ranked = rankGeminiModels(available);
+    const usable = ranked.length ? ranked : FALLBACK_GEMINI_MODELS.filter((name) => available.includes(name));
+    chain = [...(configured && available.includes(configured) ? [configured] : []), ...usable];
+  } catch (error) {
+    console.error("gemini model list failed", error instanceof Error ? error.message : error);
+    chain = [...(configured ? [configured] : []), ...FALLBACK_GEMINI_MODELS];
+  }
+  const unique = [...new Set(chain)];
+  return (unique.length ? unique : FALLBACK_GEMINI_MODELS).slice(0, 4);
+}
+
+function geminiAttempt(model: string, image: VisionImage, instruction: string): Attempt {
+  return {
+    label: model,
+    async run(signal) {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": geminiKey() },
+        body: JSON.stringify({
+          contents: [
+            { parts: [{ text: instruction }, { inline_data: { mime_type: image.mediaType, data: image.base64 } }] },
+          ],
+          generationConfig: { responseMimeType: "application/json", temperature: 0 },
+        }),
+        signal,
+      });
+      if (response.status === 404) throw new AttemptError("unknown");
+      await check(response, model);
+      const data = (await response.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+      const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("\n");
+      if (!text) throw new AttemptError("busy");
+      return text;
+    },
+  };
+}
+
+// ---------- Anthropic / OpenAI ----------
+
+function anthropicAttempt(image: VisionImage, instruction: string): Attempt {
+  return {
+    label: "anthropic",
+    async run(signal) {
+      const response = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": process.env.ANTHROPIC_API_KEY ?? "",
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: process.env.ANTHROPIC_MODEL?.trim() || "claude-sonnet-4-5",
+          max_tokens: 4096,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "image", source: { type: "base64", media_type: image.mediaType, data: image.base64 } },
+                { type: "text", text: instruction },
+              ],
+            },
+          ],
+        }),
+        signal,
+      });
+      await check(response, "anthropic");
+      const data = (await response.json()) as { content?: { type: string; text?: string }[] };
+      const text = data.content?.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n");
+      if (!text) throw new AttemptError("busy");
+      return text;
+    },
+  };
+}
+
+function openaiAttempt(image: VisionImage, instruction: string): Attempt {
+  return {
+    label: "openai",
+    async run(signal) {
+      const response = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${process.env.OPENAI_API_KEY ?? ""}` },
+        body: JSON.stringify({
+          model: process.env.OPENAI_MODEL?.trim() || "gpt-4o",
+          response_format: { type: "json_object" },
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: instruction },
+                { type: "image_url", image_url: { url: `data:${image.mediaType};base64,${image.base64}` } },
+              ],
+            },
+          ],
+        }),
+        signal,
+      });
+      await check(response, "openai");
+      const data = (await response.json()) as { choices?: { message?: { content?: string } }[] };
+      const text = data.choices?.[0]?.message?.content;
+      if (!text) throw new AttemptError("busy");
+      return text;
+    },
+  };
+}
+
+export async function readImageWithVision(provider: VisionName, image: VisionImage, instruction: string): Promise<string> {
+  if (provider === "anthropic") return runWithFallback([anthropicAttempt(image, instruction)]);
+  if (provider === "openai") return runWithFallback([openaiAttempt(image, instruction)]);
+  const models = await geminiModelChain();
+  return runWithFallback(models.map((model) => geminiAttempt(model, image, instruction)));
+}

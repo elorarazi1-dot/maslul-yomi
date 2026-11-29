@@ -17,7 +17,7 @@ interface StoredGeo {
 }
 
 export interface GeocodeOutcome extends StoredGeo {
-  source: "confirmed" | "cache" | "known" | "gazetteer" | "nominatim" | "photon" | "ors" | "google" | "none";
+  source: "confirmed" | "cache" | "known" | "gazetteer" | "nominatim" | "photon" | "google" | "none";
 }
 
 const memoryCache = new Map<string, StoredGeo>();
@@ -92,7 +92,6 @@ export async function geocodeAddress(
     : [
         { name: "nominatim", run: () => geocodeNominatim(query, options?.hint) },
         { name: "photon", run: () => geocodePhoton(query) },
-        ...(process.env.ORS_API_KEY?.trim() ? [{ name: "ors", run: () => geocodeOrs(query) }] : []),
       ];
   let weak: GeocodeOutcome | null = null;
   for (const provider of providers) {
@@ -291,29 +290,6 @@ async function geocodePhoton(address: string): Promise<GeocodeOutcome> {
     last = outcome;
   }
   return last;
-}
-
-async function geocodeOrs(address: string): Promise<GeocodeOutcome> {
-  const key = process.env.ORS_API_KEY?.trim() ?? "";
-  const query = spellFix(address);
-  const url = new URL("https://api.openrouteservice.org/geocode/search");
-  url.searchParams.set("api_key", key);
-  url.searchParams.set("text", query);
-  url.searchParams.set("boundary.country", "IL");
-  url.searchParams.set("size", "6");
-  const response = await fetch(url, { signal: AbortSignal.timeout(8_000) });
-  if (!response.ok) throw new Error(`ORS geocode ${response.status}`);
-  const data = (await response.json()) as {
-    features?: { geometry?: { coordinates?: [number, number] }; properties?: { label?: string; name?: string } }[];
-  };
-  const hits: RawHit[] = [];
-  for (const feature of data.features ?? []) {
-    const coords = feature.geometry?.coordinates;
-    const label = feature.properties?.label || feature.properties?.name;
-    if (coords && label) hits.push({ lat: coords[1], lng: coords[0], label });
-  }
-  const classified = classifyResults(rankHits(query, hits), inIsrael, haversineKm);
-  return flagGuess({ ...classified, source: "ors" });
 }
 
 /** Fallback geocoders match by name only, so ask the user to confirm unless the name is a near-exact match. */

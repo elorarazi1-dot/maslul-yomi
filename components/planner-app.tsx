@@ -32,6 +32,9 @@ export function PlannerApp() {
   const [phase, setPhase] = useState<Phase>("input");
   const [workLabel, setWorkLabel] = useState("עובדים על המסלול…");
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (error) errorRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [error]);
   const retryRef = useRef<(() => void) | null>(null);
   const [startLabel, setStartLabel] = useState("כפר סבא");
   const [endLabel, setEndLabel] = useState("כפר סבא");
@@ -45,6 +48,7 @@ export function PlannerApp() {
   const [record, setRecord] = useState<RouteRecord | null>(null);
   const [recent, setRecent] = useState<RouteSummary[]>([]);
   const [recentError, setRecentError] = useState("");
+  const errorRef = useRef<HTMLDivElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -177,17 +181,21 @@ export function PlannerApp() {
     setError("");
     setPhase("working");
     setWorkLabel(image ? "קוראים את הדף ומאתרים כתובות…" : "קוראים את הרשימה ומאתרים כתובות…");
-    const result = await api<ReviewPayload>("/api/extract", {
-      method: "POST",
-      body: JSON.stringify(
-        photoExtractRequest({
-          text,
-          photo: image ? { base64: image.base64, mediaType: image.mediaType } : null,
-          startLabel,
-          endLabel,
-        }),
-      ),
-    });
+    const body = JSON.stringify(
+      photoExtractRequest({
+        text,
+        photo: image ? { base64: image.base64, mediaType: image.mediaType } : null,
+        startLabel,
+        endLabel,
+      }),
+    );
+    let result = await api<ReviewPayload>("/api/extract", { method: "POST", body, timeoutMs: 120_000 });
+    // The free server sleeps when idle; a gateway error right after waking is worth one more try.
+    if (!result.ok && !result.code && [0, 502, 503, 504].includes(result.status)) {
+      setWorkLabel("השרת מתעורר, מנסים שוב…");
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      result = await api<ReviewPayload>("/api/extract", { method: "POST", body, timeoutMs: 120_000 });
+    }
     if (!result.ok) {
       setPhase("input");
       setError(result.error);
@@ -247,7 +255,7 @@ export function PlannerApp() {
     <div>
       <Steps phase={phase} />
       {error && phase !== "working" ? (
-        <div className="mb-4">
+        <div className="mb-4" ref={errorRef}>
           <ErrorBanner message={error} onRetry={retryRef.current ?? undefined} />
         </div>
       ) : null}
@@ -314,8 +322,11 @@ export function PlannerApp() {
               capture="environment"
               aria-label="צילום הדף במצלמה"
               onChange={(event) => {
-                void onFile(event.target.files?.[0]);
-                event.target.value = "";
+                // Reset only after the file was read: clearing the input early can make iOS drop the photo.
+                const input = event.target;
+                void onFile(input.files?.[0]).finally(() => {
+                  input.value = "";
+                });
               }}
             />
             <input
@@ -325,8 +336,11 @@ export function PlannerApp() {
               accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
               aria-label="העלאת תמונה של הדף"
               onChange={(event) => {
-                void onFile(event.target.files?.[0]);
-                event.target.value = "";
+                // Reset only after the file was read: clearing the input early can make iOS drop the photo.
+                const input = event.target;
+                void onFile(input.files?.[0]).finally(() => {
+                  input.value = "";
+                });
               }}
             />
 

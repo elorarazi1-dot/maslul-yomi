@@ -1,4 +1,5 @@
 import { extractStops } from "@/lib/extract";
+import { VisionError } from "@/lib/vision";
 import { jsonError, readBody, requireUser } from "@/lib/http";
 import { locateStops } from "@/lib/pipeline";
 
@@ -31,6 +32,10 @@ export async function POST(request: Request) {
       extractor: extracted.extractor,
     });
   } catch (error) {
+    if (error instanceof VisionError) {
+      return Response.json({ error: error.message, code: error.kind }, { status: error.httpStatus });
+    }
+    console.error("extract failed", error instanceof Error ? error.message : error);
     const message = error instanceof Error ? error.message : "פענוח התחנות נכשל. נסו שוב.";
     return jsonError(message, 422);
   }
