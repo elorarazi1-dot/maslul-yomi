@@ -1,8 +1,9 @@
 import { addressQueries, classifyResults, lookupKnown, normalizeAddress } from "@/lib/address";
 import { GENERIC_WORDS, lookupGazetteer } from "@/lib/gazetteer";
 import { haversineKm, inIsrael, ISRAEL_BBOX } from "@/lib/geo";
-import { decideFromCandidates, directMatch, labelHasSettlement, rankCandidates, relevance, type RawHit, type RankContext } from "@/lib/candidates";
+import { corroborate, decideFromCandidates, directMatch, labelHasSettlement, rankCandidates, relevance, type RawHit, type RankContext } from "@/lib/candidates";
 import { namedSettlement } from "@/lib/cities";
+import { expandAbbreviations } from "@/lib/hebrew-abbrev";
 import { spellFix } from "@/lib/place-list";
 import { buildVariants, type Variant } from "@/lib/query-variants";
 import { configuredVision } from "@/lib/providers";
@@ -67,12 +68,14 @@ export interface GeocodeOptions {
   /** Run the extended search (variants, nearby context, model lookup) when the quick chain fails. */
   deep?: boolean;
   context?: RankContext;
+  /** Addresses a model proposed for this place (search strings only). They are geocoded and cross-checked, never trusted alone. */
+  llmQueries?: { query: string; confidence: number; grounded?: boolean }[];
   /** Epoch ms after which the extended search stops starting new requests. */
   deadline?: number;
 }
 
 export async function geocodeAddress(address: string, options?: GeocodeOptions): Promise<GeocodeOutcome> {
-  const query = address.trim();
+  const query = expandAbbreviations(address.trim()) || address.trim();
   if (!query) return empty("none");
   const key = normalizeAddress(query);
 
@@ -184,7 +187,7 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
       console.error("deep search request failed", error instanceof Error ? error.message : error);
     }
   };
-  const decide = () => decideFromCandidates(rankCandidates(query, hits, context));
+  const decide = () => decideFromCandidates(rankCandidates(query, corroborate(query, hits), context));
   const settled = () => {
     const decision = decide();
     return decision.status === "ok" && !decision.lowConfidence ? decision : null;
@@ -202,7 +205,14 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
       if (settled()) break;
     }
   }
-  if (!settled() && configuredVision() === "gemini" && timeLeft() > 8000) {
+  // Addresses a company lookup proposed: geocode each, then let corroboration and region checks rank them.
+  for (const proposal of options.llmQueries ?? []) {
+    if (settled()) break;
+    const variant: Variant = { query: proposal.query, reason: proposal.grounded ? "grounded" : "llm" };
+    await search(variant, false);
+    await search(variant, true);
+  }
+  if (!settled() && !options.llmQueries && configuredVision() === "gemini" && timeLeft() > 8000) {
     for (const suggestion of await suggestPlaceQueries(query, context?.cities ?? [])) {
       const variant: Variant = { query: suggestion, reason: "llm" };
       await search(variant, false);

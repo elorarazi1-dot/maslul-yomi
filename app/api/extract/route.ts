@@ -25,6 +25,7 @@ export async function POST(request: Request) {
       extracted.stops,
       typeof body.startLabel === "string" && body.startLabel.trim() ? body.startLabel.trim() : "כפר סבא",
       typeof body.endLabel === "string" && body.endLabel.trim() ? body.endLabel.trim() : "כפר סבא",
+      extracted.meta,
     );
     return Response.json({
       ...located,

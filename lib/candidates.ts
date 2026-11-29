@@ -75,7 +75,30 @@ const REASON_PENALTY: Record<string, number> = {
   "similar-name": 0.05,
   phonetic: 0.1,
   llm: 0.05,
+  grounded: 0.05,
+  corroborated: 0,
 };
+
+const GROUNDED_CAP = 0.85;
+const LLM_CAP = 0.79;
+
+/**
+ * A model-suggested address that lands within 3 km of a map hit for the typed name (or the other way round)
+ * is confirmed by two independent sources: promote both to "corroborated".
+ */
+export function corroborate(query: string, hits: RawHit[]): RawHit[] {
+  const isModel = (hit: RawHit) => hit.reason === "llm" || hit.reason === "grounded";
+  return hits.map((hit) => {
+    const others = hits.filter((other) => isModel(other) !== isModel(hit) && haversineKm(other, hit) <= 3);
+    if (!others.length) return hit;
+    const named = isModel(hit) ? others : [hit];
+    const settlement = namedSettlement(query);
+    // The settlement alone ("נתיבות") is not evidence for a specific site inside it.
+    const evidence = named.some((item) => relevance(query, item.label) >= 0.65 && item.label.split(",")[0].trim() !== settlement);
+    if (!evidence) return hit;
+    return { ...hit, reason: "corroborated" as const };
+  });
+}
 
 export function scoreHit(query: string, hit: RawHit, context?: RankContext): number {
   const reason = hit.reason ?? "original";
@@ -83,19 +106,21 @@ export function scoreHit(query: string, hit: RawHit, context?: RankContext): num
   // A part of the text (or a stripped version) matching says little about the whole, so only full rewrites count.
   const viaScore = hit.via && reason !== "part" && reason !== "stripped" ? relevance(hit.via, hit.label) * 0.92 : 0;
   let score = Math.max(direct, viaScore) - (REASON_PENALTY[reason] ?? 0.05);
+  // Two independent sources agree on where it is: that is stronger than how well the label reads.
+  if (reason === "corroborated") score = Math.max(score, 0.88);
   const others = context?.others ?? [];
   if (others.length) {
     const nearest = Math.min(...others.map((point) => haversineKm(point, hit)));
     if (nearest <= 15) score += 0.1;
     else if (nearest <= 40) score += 0.05;
-    else if (nearest > 120) score -= 0.1;
+    else if (nearest > 120) score -= reason === "llm" || reason === "grounded" ? 0.25 : 0.1;
   }
   if ((context?.cities ?? []).some((city) => city && hit.label.includes(city))) score += 0.06;
   // The sheet names a city and the result is somewhere else: almost certainly a different place.
   const named = namedSettlement(query);
   if (named && !labelHasSettlement(hit.label, named)) score -= 0.3;
   // A name suggested by the model is never trusted on its own: the user confirms it.
-  const cap = reason === "llm" ? 0.79 : 1;
+  const cap = reason === "llm" ? LLM_CAP : reason === "grounded" ? GROUNDED_CAP : 1;
   return Math.max(0, Math.min(cap, score));
 }
 
@@ -146,14 +171,18 @@ export function decideFromCandidates(ranked: (GeoCandidate & { reason?: string }
       candidates,
     };
   }
-  const exact = (top.confidence ?? 0) >= 0.9 && gap >= 0.2 && (top.reason === "normalized" || top.reason === "spelling" || top.reason === "stripped");
+  const exact = (top.confidence ?? 0) >= 0.9 && gap >= 0.2 && (top.reason === "normalized" || top.reason === "spelling" || top.reason === "stripped" || top.reason === "corroborated");
   return {
     status: "ok",
     lat: top.lat,
     lng: top.lng,
     label: top.label,
     lowConfidence: exact ? undefined : true,
-    note: exact ? undefined : "נמצא בחיפוש מורחב לפי שם דומה. אשרו שזה המקום הנכון.",
+    note: exact
+      ? undefined
+      : top.reason === "grounded"
+        ? "הכתובת נמצאה בחיפוש ברשת. אשרו שזה המקום הנכון."
+        : "נמצא בחיפוש מורחב לפי שם דומה. אשרו שזה המקום הנכון.",
     candidates,
   };
 }

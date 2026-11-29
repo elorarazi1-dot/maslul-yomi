@@ -277,27 +277,139 @@ export async function readImageWithVision(provider: VisionName, image: VisionIma
 
 // ---------- Place name lookup (text only) ----------
 
-function geminiTextAttempt(model: string, prompt: string): Attempt {
+/** Google Search grounding may be missing from the free tier; after a refusal stop asking for a while. */
+let groundingBlockedUntil = 0;
+export function groundingAvailable(): boolean {
+  return Date.now() >= groundingBlockedUntil;
+}
+export function resetGrounding(): void {
+  groundingBlockedUntil = 0;
+}
+
+interface TextCallResult {
+  text: string;
+  grounded: boolean;
+}
+
+function geminiTextAttempt(model: string, prompt: string, options?: { grounding?: boolean; sink?: TextCallResult }): Attempt {
+  const grounding = options?.grounding === true;
   return {
-    label: `${model}-text`,
+    label: `${model}-text${grounding ? "-grounded" : ""}`,
     async run(signal) {
       const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-goog-api-key": geminiKey() },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: "application/json", temperature: 0 },
+          // JSON mode and tools do not mix on every model, so a grounded call asks for JSON in the prompt only.
+          ...(grounding ? { tools: [{ google_search: {} }] } : {}),
+          generationConfig: grounding ? { temperature: 0 } : { responseMimeType: "application/json", temperature: 0 },
         }),
         signal,
       });
       if (response.status === 404) throw new AttemptError("unknown");
+      if (grounding && [400, 403, 429].includes(response.status)) {
+        groundingBlockedUntil = Date.now() + 15 * 60_000;
+        console.error(`grounding unavailable on ${model}: ${response.status}`);
+        throw new AttemptError("unknown");
+      }
       await check(response, model);
-      const data = (await response.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
-      const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("\n");
+      const data = (await response.json()) as {
+        candidates?: { content?: { parts?: { text?: string }[] }; groundingMetadata?: { webSearchQueries?: string[]; groundingChunks?: unknown[] } }[];
+      };
+      const candidate = data.candidates?.[0];
+      const text = candidate?.content?.parts?.map((part) => part.text ?? "").join("\n");
       if (!text) throw new AttemptError("busy");
+      if (options?.sink) {
+        options.sink.text = text;
+        options.sink.grounded = Boolean(candidate?.groundingMetadata?.webSearchQueries?.length || candidate?.groundingMetadata?.groundingChunks?.length);
+      }
       return text;
     },
   };
+}
+
+/** One text-only Gemini call (optionally grounded in Google Search) with model fallback. Throws VisionError. */
+export async function geminiText(
+  prompt: string,
+  options?: { grounding?: boolean; models?: number; budgetMs?: number },
+): Promise<TextCallResult> {
+  const models = (await geminiModelChain()).slice(0, options?.models ?? 2);
+  const sink: TextCallResult = { text: "", grounded: false };
+  const text = await runWithFallback(
+    models.map((model) => geminiTextAttempt(model, prompt, { grounding: options?.grounding, sink })),
+    { budgetMs: options?.budgetMs ?? 20_000, pauseMs: 500 },
+  );
+  return { text, grounded: sink.grounded };
+}
+
+export function geminiConfigured(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_GENERATIVE_AI_API_KEY?.trim());
+}
+
+/** Whole-sheet understanding of pasted text: the same structured answer a photo gives. */
+export async function understandSheetText(instruction: string, text: string): Promise<string> {
+  const { text: answer } = await geminiText(`${instruction}\n\nSHEET TEXT:\n${text}`, { models: 3, budgetMs: 45_000 });
+  return answer;
+}
+
+export interface CompanyLookup {
+  queries: { query: string; confidence: number }[];
+  grounded: boolean;
+}
+
+/**
+ * Ask where a company or site probably is. Uses Google Search grounding when the key allows it, otherwise the
+ * model's own knowledge. Returns search strings only; each one is geocoded and checked against the sheet's region.
+ */
+export async function lookupCompanyAddresses(input: { name: string; city?: string; region?: string; nearCities?: string[] }): Promise<CompanyLookup> {
+  if (!geminiConfigured()) return { queries: [], grounded: false };
+  const where = [input.city && `city: ${input.city}`, input.region && `region: ${input.region}`, input.nearCities?.length && `other stops of the same day are in: ${input.nearCities.join(", ")}`].filter(Boolean).join("; ");
+  const prompt = `Where in Israel is the company or site "${input.name}"? ${where ? `Context (${where}).` : ""}
+Give up to 3 likely real locations, most likely first. Prefer a street address with house number and city; when only an industrial zone or settlement is known give that. Only include places you are reasonably sure exist. If you do not know, return an empty list. Never invent an address.
+Return ONLY JSON: {"candidates":[{"street":"","house_number":"","zone":"","city":"","confidence":0.0}]}`;
+  const parse = (raw: string) => {
+    const data = extractJsonLoose(raw);
+    const list = Array.isArray((data as { candidates?: unknown })?.candidates) ? ((data as { candidates: unknown[] }).candidates) : [];
+    const queries: { query: string; confidence: number }[] = [];
+    for (const item of list.slice(0, 3)) {
+      const c = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+      const str = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+      const street = [str(c.street), str(c.house_number)].filter(Boolean).join(" ");
+      const city = str(c.city);
+      const confidence = typeof c.confidence === "number" ? Math.max(0, Math.min(1, c.confidence)) : 0.5;
+      if (street && city) queries.push({ query: `${street}, ${city}`, confidence });
+      if (str(c.zone) && city) queries.push({ query: `${str(c.zone)}, ${city}`, confidence: confidence * 0.8 });
+      else if (city && !street) queries.push({ query: `${input.name}, ${city}`, confidence: confidence * 0.7 });
+    }
+    return queries.filter((item) => item.query.length >= 3).slice(0, 5);
+  };
+  if (groundingAvailable()) {
+    try {
+      const result = await geminiText(prompt, { grounding: true, models: 1, budgetMs: 25_000 });
+      return { queries: parse(result.text), grounded: result.grounded };
+    } catch (error) {
+      console.error("grounded lookup failed", error instanceof Error ? error.message : error);
+    }
+  }
+  try {
+    const result = await geminiText(prompt, { models: 2, budgetMs: 15_000 });
+    return { queries: parse(result.text), grounded: false };
+  } catch (error) {
+    console.error("company lookup failed", error instanceof Error ? error.message : error);
+    return { queries: [], grounded: false };
+  }
+}
+
+function extractJsonLoose(raw: string): unknown {
+  try {
+    const cleaned = raw.trim().replace(/^```(?:json)?/i, "").replace(/```$/i, "").trim();
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    return start >= 0 && end > start ? JSON.parse(cleaned.slice(start, end + 1)) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

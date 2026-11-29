@@ -34,6 +34,8 @@ export function ReviewPanel({
   const [showAll, setShowAll] = useState(false);
   const view = problemsView(review);
   const hadProblems = useRef(!view.ready);
+  const problemIds = new Set(view.problems.map((item) => item.stop.id));
+  const resolvedWithNotes = review.stops.filter((stop) => !problemIds.has(stop.id) && stop.understood);
   const visibleStops = showAll ? review.stops.map((stop, index) => ({ stop, index })) : view.problems;
 
   // Once the last problem is fixed, carry on to the route calculation without another tap.
@@ -76,6 +78,7 @@ export function ReviewPanel({
       lowConfidence: result.data.lowConfidence,
       geoNote: result.data.note,
       candidates: result.data.candidates,
+      understood: result.data.label ? `חיפוש לפי מה שהוקלד → ${result.data.label.split(",").slice(0, 2).join(",")}` : undefined,
     });
   }
 
@@ -113,7 +116,15 @@ export function ReviewPanel({
       });
       return;
     }
-    updateStop(id, { lat: candidate.lat, lng: candidate.lng, geoStatus: "ok", geoLabel: candidate.label, lowConfidence: false, geoNote: undefined });
+    updateStop(id, {
+      lat: candidate.lat,
+      lng: candidate.lng,
+      geoStatus: "ok",
+      geoLabel: candidate.label,
+      lowConfidence: false,
+      geoNote: undefined,
+      understood: `המקום נבחר על ידך: ${candidate.label.split(",").slice(0, 2).join(",")}`,
+    });
   }
 
   function applyPin() {
@@ -140,6 +151,16 @@ export function ReviewPanel({
         {view.resolvedCount > 0 ? <span className="rounded-full bg-ok-bg px-3 py-1 text-ok">✓ {view.summary}</span> : null}
         {view.problemSummary ? <span className="rounded-full bg-warn-bg px-3 py-1 text-warn">{view.problemSummary}</span> : null}
       </div>
+      {resolvedWithNotes.length > 0 ? (
+        <details className="mt-3 rounded-2xl border border-line bg-paper px-3 py-2">
+          <summary className="cursor-pointer text-sm font-medium">איך זיהינו את העצירות שאושרו ({resolvedWithNotes.length})</summary>
+          <ul className="mt-2 space-y-2 text-sm text-muted">
+            {resolvedWithNotes.map((stop) => (
+              <li key={stop.id}>{stop.understood}</li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
       {review.warnings.map((warning) => (
         <p key={warning} className="mt-3 rounded-xl bg-warn-bg px-3 py-2 text-sm font-medium text-warn">
           {warning}
@@ -164,6 +185,12 @@ export function ReviewPanel({
                 מחיקה
               </Button>
             </div>
+            {stop.understood ? (
+              <p className="mb-3 rounded-xl bg-canvas px-3 py-2 text-sm text-muted">
+                <span className="font-semibold text-ink">מה הבנו: </span>
+                {stop.understood}
+              </p>
+            ) : null}
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="sm:col-span-2">
                 <Field

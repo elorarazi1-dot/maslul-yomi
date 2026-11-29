@@ -1,30 +1,16 @@
 import { MISSING_VISION_MESSAGE } from "@/lib/camera-capture";
-import { parseModelStops } from "@/lib/model-json";
 import { parseStopSheet } from "@/lib/parser";
 import { parsePlaceList } from "@/lib/place-list";
 import { configuredVision } from "@/lib/providers";
-import { readImageWithVision, VisionError } from "@/lib/vision";
+import { UNDERSTAND_PROMPT, parseSheet, type SheetMeta } from "@/lib/understand";
+import { geminiConfigured, readImageWithVision, understandSheetText, VisionError } from "@/lib/vision";
 import type { StopDraft } from "@/lib/types";
-
-const PROMPT = `You extract delivery or visit stops from a photographed printed sheet used by an Israeli business, or from pasted Hebrew text.
-
-Return ONLY JSON:
-{"stops":[{"name":"","address":"","note":"","contact":"","phone":""}]}
-
-Rules:
-- A side column or margin of printed clock times is a schedule. IGNORE those times completely. Do not copy them into any field.
-- Any free-text or handwritten note about a stop goes into "note" VERBATIM, in the original Hebrew.
-- Keep time words inside the note when they were written as a note, for example "רק אחרי 12:00", "עד 10:00", "בבוקר", "בסוף היום". Do not invent a separate time field.
-- "address" is a full navigable Israeli address: street, number when visible, and city. Hebrew. When the sheet only gives a place name (a base, factory, park, moshav), put that place name in "address" as written.
-- "name" is the customer or business. "contact" is a person to call, when one is written. "phone" is the phone as written.
-- Never refuse and never write "unknown". If you cannot tell the full address, put the most specific place text you can read (site, company, base, settlement) in "address" exactly as written.
-- Do not invent stops. Skip unreadable lines.`;
 
 export async function extractStops(input: {
   text?: string;
   imageBase64?: string;
   mediaType?: string;
-}): Promise<{ stops: StopDraft[]; extractor: "heuristic" | "llm"; warnings: string[] }> {
+}): Promise<{ stops: StopDraft[]; extractor: "heuristic" | "llm"; warnings: string[]; meta?: SheetMeta }> {
   const warnings: string[] = [];
   const text = input.text?.trim() ?? "";
   const hasImage = Boolean(input.imageBase64);
@@ -46,17 +32,9 @@ export async function extractStops(input: {
     }
     const image = await normalizeImage(input.imageBase64 ?? "", input.mediaType || "image/jpeg");
     try {
-      const instruction = text ? `${PROMPT}\n\nטקסט נוסף מהמשתמש:\n${text}` : PROMPT;
+      const instruction = text ? `${UNDERSTAND_PROMPT}\n\nטקסט נוסף מהמשתמש:\n${text}` : UNDERSTAND_PROMPT;
       const raw = await readImageWithVision(provider, image, instruction);
-      let stops: StopDraft[];
-      try {
-        stops = parseModelStops(raw);
-      } catch {
-        throw new VisionError("empty", "model answer was not a stop list");
-      }
-      if (stops.length === 0) throw new VisionError("empty");
-      // A stop the model could not place still has a name or description: search by that.
-      return { stops: stops.map((stop) => (stop.address ? stop : { ...stop, address: stop.name })), extractor: "llm", warnings };
+      return fromModel(raw, warnings);
     } catch (error) {
       if (text) {
         warnings.push("זיהוי התמונה נכשל, ולכן השתמשנו בטקסט שהודבק.");
@@ -66,7 +44,29 @@ export async function extractStops(input: {
     }
   }
 
+  // Pasted text: one structured call lets the model tell company names from street addresses.
+  if (configuredVision() === "gemini" && geminiConfigured()) {
+    try {
+      return fromModel(await understandSheetText(UNDERSTAND_PROMPT, text), warnings);
+    } catch (error) {
+      console.error("sheet understanding failed, using the plain parser", error instanceof Error ? error.message : error);
+    }
+  }
   return { ...heuristic(text), warnings };
+}
+
+/** Turn the model's whole-sheet answer into stops. A start or end row is reported, not added as a stop. */
+function fromModel(raw: string, warnings: string[]): { stops: StopDraft[]; extractor: "llm"; warnings: string[]; meta: SheetMeta } {
+  let parsed;
+  try {
+    parsed = parseSheet(raw);
+  } catch {
+    throw new VisionError("empty", "model answer was not a stop list");
+  }
+  if (parsed.stops.length === 0) throw new VisionError("empty");
+  if (parsed.meta.start) warnings.push(`הדף מציין נקודת יציאה: ${parsed.meta.start}. היא לא נוספה כתחנה, אפשר לעדכן אותה בשדה היציאה.`);
+  if (parsed.meta.end) warnings.push(`הדף מציין נקודת סיום: ${parsed.meta.end}. היא לא נוספה כתחנה, אפשר לעדכן אותה בשדה הסיום.`);
+  return { stops: parsed.stops, extractor: "llm", warnings, meta: parsed.meta };
 }
 
 function heuristic(text: string): { stops: StopDraft[]; extractor: "heuristic" } {

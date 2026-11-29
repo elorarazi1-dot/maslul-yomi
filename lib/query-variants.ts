@@ -1,5 +1,6 @@
 import { GAZETTEER, GENERIC_WORDS } from "@/lib/gazetteer";
 import { allSettlementNames, cityOf } from "@/lib/cities";
+import { expandAbbreviations, hasHebrew, hasLatin, splitScripts } from "@/lib/hebrew-abbrev";
 import { spellFix } from "@/lib/place-list";
 import { phraseSkeleton, similarity, tokenize } from "@/lib/text-match";
 
@@ -8,7 +9,7 @@ import { phraseSkeleton, similarity, tokenize } from "@/lib/text-match";
  * phonetic variants, similar known names, with and without city. Pure functions, no network.
  */
 
-export type VariantReason = "normalized" | "spelling" | "similar-name" | "phonetic" | "stripped" | "part" | "with-city" | "llm";
+export type VariantReason = "normalized" | "spelling" | "similar-name" | "phonetic" | "stripped" | "part" | "with-city" | "llm" | "grounded" | "corroborated";
 
 export interface Variant {
   query: string;
@@ -32,7 +33,7 @@ const CONFUSABLE: Record<string, string[]> = {
 };
 
 export function normalizeText(text: string): string {
-  return text
+  return expandAbbreviations(text)
     .replace(/[\u0591-\u05C7]/g, "")
     .replace(/[\u05F3\u2019\u2018`´]/g, "'")
     .replace(/[\u05F4\u201C\u201D]/g, '"')
@@ -110,6 +111,14 @@ export function buildVariants(address: string, context?: { cities?: string[] }, 
         add([...tokens.slice(0, i), name, ...tokens.slice(i + length)].join(" "), "similar-name");
       }
     }
+  }
+
+  // Mixed Hebrew/English names: each script alone is often what the map knows the place by.
+  if (hasHebrew(normalized) && hasLatin(normalized)) {
+    const { hebrew, latin } = splitScripts(normalized);
+    const city = cityOf(normalized);
+    if (latin) add(city && !latin.includes(city) ? `${latin} ${city}` : latin, "part");
+    if (hebrew) add(hebrew, "part");
   }
 
   // Comma parts alone: "name, city" -> "name", "city".
