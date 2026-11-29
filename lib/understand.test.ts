@@ -91,3 +91,10 @@ describe("tolerant parsing", () => {
     expect(parsed.stops[0].understanding?.region).toBe('אזה"ת צפוני');
   });
 });
+
+describe("model output cleanup", () => {
+  it("turns Arabic look-alike letters inside a Hebrew word back into Hebrew", () => {
+    const parsed = parseSheet(sheet([{ kind: "company_or_site", name: "מפעל פל\u0633\u0627ون", city: "" }]));
+    expect(parsed.stops[0].understanding?.name).toBe("מפעל פלסאון");
+  });
+});

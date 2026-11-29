@@ -81,3 +81,18 @@ export function classifyLine(text: string): { kind: StopKind; confidence: number
   if (company) return { kind: "company_or_site", confidence: 0.7 };
   return { kind: "company_or_site", confidence: 0.4 };
 }
+
+const ARABIC_TO_HEBREW: Record<string, string> = {
+  ا: "א", ب: "ב", ت: "ת", ث: "ת", ج: "ג", ح: "ח", خ: "כ", د: "ד", ذ: "ד", ر: "ר", ز: "ז", س: "ס", ش: "ש", ص: "צ",
+  ض: "צ", ط: "ט", ظ: "ט", ع: "ע", غ: "ג", ف: "פ", ق: "ק", ك: "כ", ل: "ל", م: "מ", ن: "נ", ه: "ה", و: "ו", ي: "י",
+  ى: "י", ة: "ה", ء: "", أ: "א", إ: "א", آ: "א", ؤ: "ו", ئ: "י",
+};
+
+/** Vision models sometimes return Arabic look-alike letters inside a Hebrew word ("פלساון"); turn them back into Hebrew. */
+export function arabicToHebrew(text: string): string {
+  if (!/[\u0600-\u06FF]/.test(text) || !hasHebrew(text)) return text;
+  const FINAL: Record<string, string> = { נ: "ן", מ: "ם", צ: "ץ", פ: "ף", כ: "ך" };
+  return text.replace(/\S*[\u0600-\u06FF]\S*/g, (word) =>
+    word.replace(/[\u0600-\u06FF]/g, (char) => ARABIC_TO_HEBREW[char] ?? char).replace(/[נמצפכ](?![א-ת])/, (letter) => FINAL[letter]),
+  );
+}

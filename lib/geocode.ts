@@ -20,6 +20,8 @@ interface StoredGeo {
   /** A best guess the user should confirm in the review screen. */
   lowConfidence?: boolean;
   note?: string;
+  /** How the winning candidate was found in the extended search (name, model proposal, both...). */
+  matchReason?: string;
 }
 
 export interface GeocodeOutcome extends StoredGeo {
@@ -243,6 +245,7 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
       ),
     };
   }
+  decision = { ...decision, candidates: dedupeByLabel(decision.candidates) };
   // Still nothing settled and the sheet names a city: offer the city centre as a rough starting point.
   const city = namedSettlement(query);
   if (decision.status !== "ok" && city && timeLeft() > 2500) {
@@ -269,6 +272,11 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
     }
   }
   return { ...decision, source: "nominatim" };
+}
+
+function dedupeByLabel(items: GeoCandidate[]): GeoCandidate[] {
+  const seen = new Set<string>();
+  return items.filter((item) => (seen.has(item.label) ? false : (seen.add(item.label), true)));
 }
 
 function nearestCenter(points?: LatLng[]): LatLng | undefined {

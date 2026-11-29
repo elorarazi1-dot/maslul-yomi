@@ -34,7 +34,8 @@ describe("routing by kind", () => {
     const company = planStop(draft({ kind: "company_or_site", name: "טרה", city: "נתיבות" }), "");
     const ok = { status: "ok" as const, lat: 31.4, lng: 34.6, label: "טרה, נתיבות, ישראל", candidates: [], source: "nominatim" as const };
     expect(explainResolution(company, ok, {})).toBe("זוהה כשם חברה/אתר: טרה (נתיבות) → טרה, נתיבות");
-    expect(explainResolution(company, ok, { lookup: "model" })).toContain("הוצעה על ידי המודל ואומתה במפה");
+    expect(explainResolution(company, { ...ok, matchReason: "corroborated" }, { lookup: "model" })).toContain("הוצעה על ידי המודל ואומתה במפה");
+    expect(explainResolution(company, { ...ok, matchReason: "normalized" }, { lookup: "model" })).not.toContain("המודל");
     const street = planStop(draft({ kind: "street_address", street: "הרצל", houseNumber: "10" }), "כפר סבא");
     expect(explainResolution(street, { ...ok, label: "הרצל, כפר סבא" }, {})).toContain("זוהה ככתובת: הרצל 10, כפר סבא (העיר הושלמה לפי שאר הדף)");
     expect(explainResolution(company, { ...ok, status: "missing", lat: null, lng: null, label: "" }, {})).toContain("לא נמצא מיקום ודאי");

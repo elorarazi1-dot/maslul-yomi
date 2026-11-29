@@ -27,6 +27,7 @@ export interface Decision {
   label: string;
   lowConfidence?: boolean;
   note?: string;
+  matchReason?: string;
   candidates: GeoCandidate[];
 }
 
@@ -41,7 +42,11 @@ export function labelHasSettlement(label: string, settlement: string): boolean {
 const STREET_WORDS = new Set(["רחוב", "רח", "שדרות", "שד", "דרך", "סמטת", "כיכר", "ככר"]);
 
 function queryWords(query: string): string[] {
-  return tokenize(query).filter((word) => !GENERIC_WORDS.has(word) && !STREET_WORDS.has(word) && !/^\d+[א-ת]?$/.test(word));
+  const words = tokenize(query).filter((word) => !GENERIC_WORDS.has(word) && !STREET_WORDS.has(word) && !/^\d+[א-ת]?$/.test(word));
+  // The settlement is checked on its own (bonus / mismatch penalty); the name part decides how well the place matches.
+  const settlement = new Set(tokenize(namedSettlement(query)));
+  const name = words.filter((word) => !settlement.has(word));
+  return name.length ? name : words;
 }
 
 /** How closely the whole result label equals the typed text (ignoring house numbers), 0..1. Stricter than relevance. */
@@ -118,6 +123,8 @@ export function scoreHit(query: string, hit: RawHit, context?: RankContext): num
   }
   if ((context?.cities ?? []).some((city) => city && hit.label.includes(city))) score += 0.06;
   // The sheet names a city and the result is somewhere else: almost certainly a different place.
+  // Street-corner results ("A/B") are weaker than the street itself when a house number was asked for.
+  if (/\d/.test(query) && /\//.test(hit.label.split(",")[0] ?? "")) score -= 0.2;
   const named = namedSettlement(query);
   if (named && !labelHasSettlement(hit.label, named)) score -= 0.3;
   // A name suggested by the model is never trusted on its own: the user confirms it.
@@ -178,6 +185,7 @@ export function decideFromCandidates(ranked: (GeoCandidate & { reason?: string }
     lat: top.lat,
     lng: top.lng,
     label: top.label,
+    matchReason: top.reason,
     lowConfidence: exact ? undefined : true,
     note: exact
       ? undefined

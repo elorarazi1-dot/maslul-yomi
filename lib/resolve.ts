@@ -74,8 +74,12 @@ export function explainResolution(
   }
   const tail: string[] = [];
   if (how.via === "name") tail.push("נמצא לפי שם, כי הכתובת לא נמצאה");
-  if (how.lookup === "grounded") tail.push("הכתובת נמצאה בחיפוש ברשת");
-  else if (how.lookup === "model") tail.push(outcome.lowConfidence ? "הכתובת הוצעה על ידי המודל" : "הכתובת הוצעה על ידי המודל ואומתה במפה");
+  // Only claim a model proposal when it is what actually produced the winning candidate.
+  const fromModel = outcome.matchReason === "llm" || outcome.matchReason === "grounded" || outcome.matchReason === "corroborated";
+  if (how.lookup && fromModel) {
+    if (outcome.matchReason === "grounded" || (how.lookup === "grounded" && outcome.matchReason === "corroborated")) tail.push("הכתובת נמצאה בחיפוש ברשת");
+    else tail.push(outcome.matchReason === "corroborated" ? "הכתובת הוצעה על ידי המודל ואומתה במפה" : "הכתובת הוצעה על ידי המודל");
+  }
   if (outcome.lowConfidence && outcome.status === "ok") tail.push("דורש אישור");
   return `${head} → ${found}${tail.length ? ` · ${tail.join(" · ")}` : ""}`;
 }

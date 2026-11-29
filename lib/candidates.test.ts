@@ -67,3 +67,18 @@ describe("ranking and ask-the-user decision", () => {
     expect(decideFromCandidates(wrongCity).status).not.toBe("ok");
   });
 });
+
+describe("name-part matching", () => {
+  const hit = (label: string, lat: number, lng: number) => ({ lat, lng, label, reason: "normalized" as const });
+
+  it("does not let the shared city make an unrelated name look like a match", () => {
+    const ranked = rankCandidates("אסם, אשדוד", [hit("אסותא אשדוד, אשדוד, ישראל", 31.78, 34.65)]);
+    expect(ranked[0].confidence ?? 0).toBeLessThan(0.7);
+  });
+
+  it("prefers the street over a street corner when a house number was given", () => {
+    const ranked = rankCandidates("ז'בוטינסקי 25, רמת גן", [hit("ז׳בוטינסקי/רמב״ם, רמת גן, ישראל", 32.08, 34.81), hit("ז'בוטינסקי, רמת גן, ישראל", 32.083, 34.812)]);
+    expect(ranked[0].label).toContain("ז'בוטינסקי, רמת גן");
+    expect(decideFromCandidates(ranked).status).toBe("ok");
+  });
+});

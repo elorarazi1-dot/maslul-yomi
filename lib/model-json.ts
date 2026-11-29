@@ -1,3 +1,4 @@
+import { arabicToHebrew } from "@/lib/hebrew-abbrev";
 import { interpretNote } from "@/lib/parser";
 import type { StopDraft } from "@/lib/types";
 
@@ -61,5 +62,5 @@ export function normalizeModelStop(row: unknown, index: number): StopDraft {
 }
 
 export function textField(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
+  return typeof value === "string" ? arabicToHebrew(value.trim()) : "";
 }
