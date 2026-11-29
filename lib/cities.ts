@@ -100,7 +100,7 @@ export function namedSettlement(text: string): string {
   const padded = ` ${text.replace(/[-–,.()״"׳']/g, " ").replace(/\s+/g, " ")} `;
   let best = "";
   for (const name of SETTLEMENT_SET) {
-    if (name.length < 4 || name.length <= best.length) continue;
+    if (name.length < 3 || name.length <= best.length) continue;
     if (padded.includes(` ${name} `)) best = name;
   }
   return best || cityOf(text);

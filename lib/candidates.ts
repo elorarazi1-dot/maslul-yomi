@@ -72,7 +72,8 @@ const REASON_PENALTY: Record<string, number> = {
 export function scoreHit(query: string, hit: RawHit, context?: RankContext): number {
   const reason = hit.reason ?? "original";
   const direct = relevance(query, hit.label);
-  const viaScore = hit.via ? relevance(hit.via, hit.label) * 0.92 : 0;
+  // A part of the text (or a stripped version) matching says little about the whole, so only full rewrites count.
+  const viaScore = hit.via && reason !== "part" && reason !== "stripped" ? relevance(hit.via, hit.label) * 0.92 : 0;
   let score = Math.max(direct, viaScore) - (REASON_PENALTY[reason] ?? 0.05);
   const others = context?.others ?? [];
   if (others.length) {
