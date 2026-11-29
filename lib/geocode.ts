@@ -2,7 +2,7 @@ import { addressQueries, classifyResults, lookupKnown, normalizeAddress } from "
 import { GENERIC_WORDS, lookupGazetteer } from "@/lib/gazetteer";
 import { haversineKm, inIsrael, ISRAEL_BBOX } from "@/lib/geo";
 import { decideFromCandidates, directMatch, rankCandidates, relevance, type RawHit, type RankContext } from "@/lib/candidates";
-import { cityOf } from "@/lib/cities";
+import { namedSettlement } from "@/lib/cities";
 import { spellFix } from "@/lib/place-list";
 import { buildVariants, type Variant } from "@/lib/query-variants";
 import { configuredVision } from "@/lib/providers";
@@ -214,7 +214,7 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
 
   let decision = decide();
   // Still nothing settled and the sheet names a city: offer the city centre as a rough starting point.
-  const city = cityOf(query);
+  const city = namedSettlement(query);
   if (decision.status !== "ok" && city && timeLeft() > 2500) {
     try {
       const [center] = await nominatimSlot(() => nominatimSearch(city, undefined));

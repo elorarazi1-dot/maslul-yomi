@@ -100,7 +100,9 @@ describe("extended search when the quick chain finds nothing", () => {
     });
     const outcome = await run(geocodeAddress("תחנה של חברת החשמל בחדרה", { deep: true, refresh: true, deadline: Date.now() + 60_000 }));
     expect(calls.some((call) => call.includes("generativelanguage"))).toBe(true);
-    expect(outcome.lat).toBeCloseTo(32.46, 1);
+    // A model-suggested name is offered for confirmation, not accepted silently.
+    expect(outcome.candidates[0].lat).toBeCloseTo(32.46, 1);
+    expect(outcome.status === "ambiguous" || outcome.lowConfidence === true).toBe(true);
   });
 
   it("stays missing, without inventing a place, when nothing is found anywhere", async () => {

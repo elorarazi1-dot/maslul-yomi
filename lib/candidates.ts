@@ -1,4 +1,4 @@
-import { cityOf } from "@/lib/cities";
+import { namedSettlement } from "@/lib/cities";
 import { GENERIC_WORDS } from "@/lib/gazetteer";
 import { haversineKm, inIsrael } from "@/lib/geo";
 import { phraseSkeleton, similarity, tokenize } from "@/lib/text-match";
@@ -83,9 +83,11 @@ export function scoreHit(query: string, hit: RawHit, context?: RankContext): num
   }
   if ((context?.cities ?? []).some((city) => city && hit.label.includes(city))) score += 0.06;
   // The sheet names a city and the result is somewhere else: almost certainly a different place.
-  const named = cityOf(query);
+  const named = namedSettlement(query);
   if (named && !hit.label.replace(/[-–]/g, " ").includes(named)) score -= 0.3;
-  return Math.max(0, Math.min(1, score));
+  // A name suggested by the model is never trusted on its own: the user confirms it.
+  const cap = reason === "llm" ? 0.79 : 1;
+  return Math.max(0, Math.min(cap, score));
 }
 
 function areaOf(label: string): string {

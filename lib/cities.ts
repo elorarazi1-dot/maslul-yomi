@@ -94,3 +94,14 @@ export function isSettlementName(phrase: string): boolean {
 export function allSettlementNames(): string[] {
   return [...SETTLEMENT_SET];
 }
+
+/** The longest town, moshav or kibbutz name that appears as whole words in the text, or "". */
+export function namedSettlement(text: string): string {
+  const padded = ` ${text.replace(/[-–,.()״"׳']/g, " ").replace(/\s+/g, " ")} `;
+  let best = "";
+  for (const name of SETTLEMENT_SET) {
+    if (name.length < 4 || name.length <= best.length) continue;
+    if (padded.includes(` ${name} `)) best = name;
+  }
+  return best || cityOf(text);
+}
