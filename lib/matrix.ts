@@ -33,6 +33,8 @@ export async function routeGeometry(points: LatLng[]): Promise<{
       },
       body: JSON.stringify({
         coordinates: points.map((point) => [point.lng, point.lat]),
+        // Place names resolve to park or base centres that can be far from a road. -1 = snap to the nearest road at any distance.
+        radiuses: points.map(() => -1),
       }),
       signal: AbortSignal.timeout(20_000),
     });

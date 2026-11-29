@@ -44,7 +44,7 @@ export async function renderRouteMapPng(
   const placed: { input: Buffer; left: number; top: number }[] = [];
   let tilesAvailable = false;
 
-  await runPool(tiles, 4, async (tile) => {
+  await runPool(tiles, 3, async (tile) => {
     const buffer = await fetchTile(tile).catch(() => null);
     if (!buffer) return;
     const layer = await cropTile(buffer, tile.left, tile.top, view.width, view.height);
@@ -136,27 +136,24 @@ async function fetchCachedTile(tile: TileRef): Promise<Buffer | null> {
   const key = `${tile.z}/${tile.x}/${tile.y}`;
   const cached = tileCache.get(key);
   if (cached) return cached;
-  const urls = [
-    `https://tile.openstreetmap.org/${tile.z}/${tile.x}/${tile.y}.png`,
-    `https://basemaps.cartocdn.com/rastertiles/voyager/${tile.z}/${tile.x}/${tile.y}.png`,
-  ];
-  for (const url of urls) {
+  const url = `https://tile.openstreetmap.org/${tile.z}/${tile.x}/${tile.y}.png`;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const response = await fetch(url, {
         headers: { "User-Agent": "MaslulYomi/1.0 (Hebrew route planner; static map)", Accept: "image/png" },
         signal: AbortSignal.timeout(8000),
       });
-      if (!response.ok) continue;
-      const type = response.headers.get("content-type") ?? "";
-      if (!type.includes("image")) continue;
-      const buffer = Buffer.from(await response.arrayBuffer());
-      // Carto serves a tiny watermark PNG when no API key is configured.
-      if (buffer.length < 4096) continue;
-      rememberTile(key, buffer);
-      return buffer;
+      if (response.ok && (response.headers.get("content-type") ?? "").includes("image")) {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length > 0) {
+          rememberTile(key, buffer);
+          return buffer;
+        }
+      }
     } catch {
-      continue;
+      // retry below
     }
+    await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
   }
   return null;
 }

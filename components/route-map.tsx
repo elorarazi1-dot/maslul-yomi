@@ -14,9 +14,10 @@ export interface MapMarker {
   title: string;
 }
 
-const LIGHT = "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png";
-const DARK = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
-const ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; CARTO';
+// Standard OpenStreetMap tiles: free and keyless. Dark mode reuses them with a CSS filter.
+const TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+const ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+const DARK_TILE_CLASS = "map-tiles-dark";
 
 export function RouteMap({
   markers,
@@ -63,9 +64,11 @@ export function RouteMap({
       const map = mapRef.current;
       if (cancelled || !map) return;
       tilesRef.current?.remove();
-      tilesRef.current = L.tileLayer(theme === "dark" ? DARK : LIGHT, {
+      tilesRef.current = L.tileLayer(TILES, {
         attribution: ATTRIBUTION,
         maxZoom: 19,
+        crossOrigin: true,
+        className: theme === "dark" ? DARK_TILE_CLASS : "",
       }).addTo(map);
       map.eachLayer((layer) => {
         if (layer !== tilesRef.current) map.removeLayer(layer);
@@ -77,14 +80,19 @@ export function RouteMap({
           opacity: 0.92,
         }).addTo(map);
       }
+      const seen = new Map<string, number>();
       for (const marker of markers) {
+        const spot = `${marker.lat.toFixed(4)},${marker.lng.toFixed(4)}`;
+        const copies = seen.get(spot) ?? 0;
+        seen.set(spot, copies + 1);
+        const shown = { lat: marker.lat, lng: marker.lng + copies * 0.0003 };
         const icon = L.divIcon({
           className: "route-pin",
           html: pinHtml(marker),
           iconSize: [36, 36],
           iconAnchor: [18, 18],
         });
-        L.marker([marker.lat, marker.lng], { icon, title: marker.title, keyboard: true }).addTo(map);
+        L.marker([shown.lat, shown.lng], { icon, title: marker.title, keyboard: true }).addTo(map);
       }
       if (markers.length) {
         const bounds = L.latLngBounds(markers.map((marker) => [marker.lat, marker.lng] as [number, number]));
@@ -130,7 +138,7 @@ export function PinMap({
       if (cancelled || !hostNode) return;
       const start = initial.current;
       map = L.map(hostNode, { zoomControl: true }).setView([center.lat, center.lng], start ? 14 : 10);
-      L.tileLayer(LIGHT, { attribution: ATTRIBUTION, maxZoom: 19 }).addTo(map);
+      L.tileLayer(TILES, { attribution: ATTRIBUTION, maxZoom: 19, crossOrigin: true }).addTo(map);
       let marker = start ? L.marker([start.lat, start.lng]).addTo(map) : null;
       map.on("click", (event) => {
         const point = { lat: event.latlng.lat, lng: event.latlng.lng };

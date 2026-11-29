@@ -2,7 +2,7 @@
 
 import { Copy, Navigation } from "lucide-react";
 import dynamic from "next/dynamic";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { ErrorBanner } from "@/components/error-banner";
 import { MapImageCard } from "@/components/map-image-card";
@@ -10,6 +10,7 @@ import type { MapMarker } from "@/components/route-map";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { api } from "@/lib/client-api";
 import { formatAddressList, googleMapsLinks, wazeLink } from "@/lib/links";
 import { phoneToTel, splitPhones } from "@/lib/phone";
 import { orderedStops } from "@/lib/route-model";
@@ -41,8 +42,15 @@ export function ResultsView({
   const links = googleMapsLinks(points);
   const markers = useMemo<MapMarker[]>(() => {
     const ordered = orderedStops(record);
+    const sameSpot =
+      Math.abs(record.start.lat - record.end.lat) < 0.0005 && Math.abs(record.start.lng - record.end.lng) < 0.0005;
     return [
-      { ...record.start, kind: "start", label: "S", title: `יציאה: ${record.start.label}` },
+      {
+        ...record.start,
+        kind: "start",
+        label: sameSpot ? "S/E" : "S",
+        title: sameSpot ? `יציאה וסיום: ${record.start.label}` : `יציאה: ${record.start.label}`,
+      },
       ...ordered.map((stop, index) => ({
         lat: stop.lat,
         lng: stop.lng,
@@ -50,9 +58,10 @@ export function ResultsView({
         label: String(index + 1),
         title: stop.name || stop.address,
       })),
-      { ...record.end, kind: "end", label: "E", title: `סיום: ${record.end.label}` },
+      ...(sameSpot ? [] : [{ ...record.end, kind: "end" as const, label: "E", title: `סיום: ${record.end.label}` }]),
     ];
   }, [record]);
+  const polyline = useRoadPolyline(record, points);
 
   return (
     <div className="flex flex-col gap-4 lg:grid lg:grid-cols-[minmax(0,1fr)_380px] lg:items-start">
@@ -192,8 +201,8 @@ export function ResultsView({
       </div>
 
       <aside className="order-3 lg:sticky lg:top-20">
-        <RouteMap markers={markers} polyline={record.polyline} className="h-80 lg:h-[32rem]" />
-        <MapImageCard markers={markers} polyline={record.polyline} />
+        <RouteMap markers={markers} polyline={polyline} className="h-80 lg:h-[32rem]" />
+        <MapImageCard markers={markers} polyline={polyline} />
         <p className="mt-2 text-sm text-muted">
           S יציאה · המספרים הם סדר הנסיעה · E סיום.{" "}
           {record.geometrySource === "openrouteservice"
@@ -218,4 +227,30 @@ async function copy(value: string, success: string) {
   } catch {
     toast.error("לא הצלחנו להעתיק. נסו שוב.");
   }
+}
+
+/** After a manual reorder the saved line is straight. Ask the server for road geometry again. */
+function useRoadPolyline(record: RouteRecord, points: { lat: number; lng: number }[]): [number, number][] {
+  const key = points.map((point) => `${point.lat},${point.lng}`).join(";");
+  const [fetched, setFetched] = useState<{ key: string; line: [number, number][] } | null>(null);
+  const needsRoads = record.geometrySource === "straight";
+
+  useEffect(() => {
+    if (!needsRoads) return;
+    let cancelled = false;
+    void api<{ polyline: [number, number][]; source: string }>("/api/geometry", {
+      method: "POST",
+      body: JSON.stringify({ points: points.map((point) => ({ lat: point.lat, lng: point.lng })) }),
+    }).then((result) => {
+      if (cancelled || !result.ok || result.data.source !== "openrouteservice") return;
+      setFetched({ key, line: result.data.polyline });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, needsRoads]);
+
+  if (needsRoads && fetched?.key === key) return fetched.line;
+  return record.polyline;
 }

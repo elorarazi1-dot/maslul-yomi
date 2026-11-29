@@ -118,7 +118,7 @@ export function tilesForView(view: MapView): TileRef[] {
 }
 
 export function markerCaption(marker: MapMarkerInput): string {
-  if (marker.kind === "start") return "S";
+  if (marker.kind === "start") return marker.label === "S/E" ? "S/E" : "S";
   if (marker.kind === "end") return "E";
   return marker.label;
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { Download, Share2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorBanner } from "@/components/error-banner";
 import type { MapMarker } from "@/components/route-map";
 import { Button } from "@/components/ui/button";
@@ -17,17 +17,23 @@ export function MapImageCard({
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
+  const latest = useRef({ markers, polyline });
+  useEffect(() => {
+    latest.current = { markers, polyline };
+  });
   const markerKey = markers.map((marker) => `${marker.kind}:${marker.label}:${marker.lat}:${marker.lng}`).join("|");
   const lineKey = polyline.map((point) => point.join(",")).join(";");
 
   useEffect(() => {
     const controller = new AbortController();
+    const giveUp = window.setTimeout(() => controller.abort("timeout"), 45_000);
     const timer = window.setTimeout(() => {
       void loadImage(controller.signal);
     }, 300);
     return () => {
       controller.abort();
       window.clearTimeout(timer);
+      window.clearTimeout(giveUp);
     };
 
     async function loadImage(signal: AbortSignal) {
@@ -38,19 +44,19 @@ export function MapImageCard({
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            markers: markers.map((marker) => ({
+            markers: latest.current.markers.map((marker) => ({
               lat: marker.lat,
               lng: marker.lng,
               kind: marker.kind,
               label: marker.label,
             })),
-            polyline,
+            polyline: latest.current.polyline,
           }),
           signal,
         });
         if (response.status === 401) {
           window.dispatchEvent(new Event("maslul-unauthorized"));
-          return;
+          throw new Error("צריך להתחבר מחדש כדי ליצור את תמונת המפה.");
         }
         if (!response.ok) {
           const data = (await response.json().catch(() => ({}))) as { error?: string };
@@ -63,13 +69,13 @@ export function MapImageCard({
           return nextUrl;
         });
       } catch (reason) {
-        if (signal.aborted) return;
-        setError(reason instanceof Error ? reason.message : "לא הצלחנו ליצור את תמונת המפה. נסו שוב.");
+        if (signal.aborted && signal.reason !== "timeout") return;
+        setError(signal.reason === "timeout" ? "יצירת התמונה לוקחת יותר מדי זמן. נסו שוב." : reason instanceof Error ? reason.message : "לא הצלחנו ליצור את תמונת המפה. נסו שוב.");
       } finally {
-        if (!signal.aborted) setLoading(false);
+        if (!signal.aborted || signal.reason === "timeout") setLoading(false);
       }
     }
-  }, [attempt, lineKey, markerKey, markers, polyline]);
+  }, [attempt, lineKey, markerKey]);
 
   useEffect(() => {
     return () => {
