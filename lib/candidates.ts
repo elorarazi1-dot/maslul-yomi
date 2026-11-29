@@ -41,27 +41,32 @@ export function labelHasSettlement(label: string, settlement: string): boolean {
 
 const STREET_WORDS = new Set(["רחוב", "רח", "שדרות", "שד", "דרך", "סמטת", "כיכר", "ככר"]);
 
-function queryWords(query: string): string[] {
+/** The settlement named in the text: from the known list, or one of the cities the sheet itself mentions. */
+function namedIn(query: string, known: string[] = []): string {
+  return namedSettlement(query) || known.find((city) => city.length >= 3 && query.includes(city)) || "";
+}
+
+function queryWords(query: string, known: string[] = []): string[] {
   const words = tokenize(query).filter((word) => !GENERIC_WORDS.has(word) && !STREET_WORDS.has(word) && !/^\d+[א-ת]?$/.test(word));
   // The settlement is checked on its own (bonus / mismatch penalty); the name part decides how well the place matches.
-  const settlement = new Set(tokenize(namedSettlement(query)));
+  const settlement = new Set(tokenize(namedIn(query, known)));
   const name = words.filter((word) => !settlement.has(word));
   return name.length ? name : words;
 }
 
 /** How closely the whole result label equals the typed text (ignoring house numbers), 0..1. Stricter than relevance. */
-export function directMatch(query: string, label: string): number {
-  const words = queryWords(query);
+export function directMatch(query: string, label: string, known: string[] = []): number {
+  const words = queryWords(query, known);
   if (words.length === 0) return 0;
   const name = label.split(",")[0] ?? label;
   return Math.max(similarity(words.join(" "), name), similarity(words.join(" "), label));
 }
 
 /** How much of the typed name appears in the result label, 0..1. */
-export function relevance(query: string, label: string): number {
-  const words = queryWords(query);
+export function relevance(query: string, label: string, known: string[] = []): number {
+  const words = queryWords(query, known);
   if (words.length === 0) return 0;
-  const direct = directMatch(query, label);
+  const direct = directMatch(query, label, known);
   const labelKey = phraseSkeleton(label);
   const present = words.filter((word) => {
     const part = phraseSkeleton([word]);
@@ -108,9 +113,9 @@ export function corroborate(query: string, hits: RawHit[]): RawHit[] {
 
 export function scoreHit(query: string, hit: RawHit, context?: RankContext): number {
   const reason = hit.reason ?? "original";
-  const direct = relevance(query, hit.label);
+  const direct = relevance(query, hit.label, context?.cities);
   // A part of the text (or a stripped version) matching says little about the whole, so only full rewrites count.
-  const viaScore = hit.via && reason !== "part" && reason !== "stripped" && reason !== "with-city" ? relevance(hit.via, hit.label) * 0.92 : 0;
+  const viaScore = hit.via && reason !== "part" && reason !== "stripped" && reason !== "with-city" ? relevance(hit.via, hit.label, context?.cities) * 0.92 : 0;
   let score = Math.max(direct, viaScore) - (REASON_PENALTY[reason] ?? 0.05);
   // Two independent sources agree on where it is: that is stronger than how well the label reads.
   if (reason === "corroborated") score = Math.max(score, 0.88);
@@ -125,7 +130,7 @@ export function scoreHit(query: string, hit: RawHit, context?: RankContext): num
   // The sheet names a city and the result is somewhere else: almost certainly a different place.
   // Street-corner results ("A/B") are weaker than the street itself when a house number was asked for.
   if (/\d/.test(query) && /\//.test(hit.label.split(",")[0] ?? "")) score -= 0.2;
-  const named = namedSettlement(query);
+  const named = namedIn(query, context?.cities);
   if (named && !labelHasSettlement(hit.label, named)) score -= 0.3;
   // A name suggested by the model is never trusted on its own: the user confirms it.
   const cap = reason === "llm" ? LLM_CAP : reason === "grounded" ? GROUNDED_CAP : 1;
