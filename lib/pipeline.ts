@@ -35,7 +35,11 @@ export async function locateStops(
   };
   for (let index = 0; index < located.length; index += 1) {
     if (!addresses[index] || !needsDeepSearch(located[index]) || Date.now() > deadline - 4000) continue;
-    located[index] = await deepenGeocode(addresses[index], located[index], { hint, context, deadline });
+    located[index] = await deepenGeocode(addresses[index], located[index], {
+      hint,
+      context,
+      deadline: Math.min(deadline, Date.now() + 15_000),
+    });
   }
   return {
     start,

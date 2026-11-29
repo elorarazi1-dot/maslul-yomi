@@ -1,7 +1,8 @@
 import { addressQueries, classifyResults, lookupKnown, normalizeAddress } from "@/lib/address";
 import { GENERIC_WORDS, lookupGazetteer } from "@/lib/gazetteer";
 import { haversineKm, inIsrael, ISRAEL_BBOX } from "@/lib/geo";
-import { decideFromCandidates, rankCandidates, relevance, type RawHit, type RankContext } from "@/lib/candidates";
+import { decideFromCandidates, directMatch, rankCandidates, relevance, type RawHit, type RankContext } from "@/lib/candidates";
+import { cityOf } from "@/lib/cities";
 import { spellFix } from "@/lib/place-list";
 import { buildVariants, type Variant } from "@/lib/query-variants";
 import { configuredVision } from "@/lib/providers";
@@ -211,7 +212,32 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
     await search(variant, false);
   }
 
-  const decision = decide();
+  let decision = decide();
+  // Still nothing settled and the sheet names a city: offer the city centre as a rough starting point.
+  const city = cityOf(query);
+  if (decision.status !== "ok" && city && timeLeft() > 2500) {
+    try {
+      const [center] = await nominatimSlot(() => nominatimSearch(city, undefined));
+      if (center && inIsrael(center) && decision.candidates.every((item) => haversineKm(item, center) > 3)) {
+        decision = {
+          ...decision,
+          status: "ambiguous",
+          lat: null,
+          lng: null,
+          label: "",
+          note: decision.candidates.length
+            ? decision.note
+            : `לא מצאנו את המקום המדויק. אפשר לבחור את מרכז ${city} ולדייק על המפה, או לסמן נקודה.`,
+          candidates: [
+            ...decision.candidates,
+            { lat: center.lat, lng: center.lng, label: `${city} (מרכז העיר, מיקום משוער)`, confidence: 0.4, area: city },
+          ].slice(0, 5),
+        };
+      }
+    } catch {
+      /* the city centre is only a convenience */
+    }
+  }
   return { ...decision, source: "nominatim" };
 }
 
@@ -382,15 +408,17 @@ async function geocodePhoton(address: string): Promise<GeocodeOutcome> {
   for (const query of placeQueries(address).slice(-2)) {
     const classified = classifyResults(rankHits(query, await photonHits(query)), inIsrael, haversineKm);
     const outcome: GeocodeOutcome = { ...classified, source: "photon" };
-    if (classified.status !== "missing") return flagGuess(outcome);
+    if (classified.status !== "missing") return flagGuess(outcome, address);
     last = outcome;
   }
   return last;
 }
 
 /** Fallback geocoders match by name only, so ask the user to confirm unless the name is a near-exact match. */
-function flagGuess(outcome: GeocodeOutcome): GeocodeOutcome {
+function flagGuess(outcome: GeocodeOutcome, query?: string): GeocodeOutcome {
   if (outcome.status !== "ok") return outcome;
+  // The whole label equals what was typed (street + city): fine for routing, no need to bother the user.
+  if (query && directMatch(query, outcome.label) >= 0.88) return outcome;
   return { ...outcome, lowConfidence: true, note: "נמצא בחיפוש לפי שם. בדקו שזה המקום הנכון." };
 }
 

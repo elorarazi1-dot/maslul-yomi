@@ -110,6 +110,17 @@ describe("extended search when the quick chain finds nothing", () => {
     expect(outcome.lat).toBeNull();
   });
 
+  it("offers the city centre, never a guess, when the place inside a named city is not found", async () => {
+    stubFetch((url) => {
+      if (url.hostname.includes("photon")) return { features: [] };
+      return (url.searchParams.get("q") ?? "") === "ערד" ? nominatimHit("ערד, ישראל", 31.26, 35.21) : [];
+    });
+    const outcome = await run(geocodeAddress("מחנה זזזזז, ערד", { deep: true, refresh: true, deadline: Date.now() + 60_000 }));
+    // Either the user is asked to pick the city centre, or a rough match is flagged for confirmation: never a silent "ok".
+    expect(outcome.status === "ambiguous" || outcome.lowConfidence === true).toBe(true);
+    expect(outcome.candidates.length).toBeGreaterThan(0);
+  });
+
   it("only schedules the extended search for unsettled results", () => {
     expect(needsDeepSearch({ status: "ok" })).toBe(false);
     expect(needsDeepSearch({ status: "ok", lowConfidence: true, source: "gazetteer" })).toBe(false);

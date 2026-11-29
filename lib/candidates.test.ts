@@ -55,4 +55,11 @@ describe("ranking and ask-the-user decision", () => {
     const decision = decideFromCandidates(ranked);
     expect(decision.status === "ok" ? Boolean(decision.lowConfidence) : true).toBe(true);
   });
+
+  it("ignores house numbers and street words, and penalises results outside the named city", () => {
+    const right = rankCandidates("רחוב הנשיא 3, הרצליה", [hit("הנשיא, הרצליה, ישראל", 32.18, 34.81)]);
+    expect(right[0].confidence).toBeGreaterThanOrEqual(0.9);
+    const wrongCity = rankCandidates("אזור תעשייה צפוני, ערד", [hit("אזור תעשייה צפוני, אשדוד, ישראל", 31.8, 34.64)]);
+    expect(decideFromCandidates(wrongCity).status).not.toBe("ok");
+  });
 });

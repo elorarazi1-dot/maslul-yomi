@@ -1,3 +1,4 @@
+import { cityOf } from "@/lib/cities";
 import { GENERIC_WORDS } from "@/lib/gazetteer";
 import { haversineKm, inIsrael } from "@/lib/geo";
 import { phraseSkeleton, similarity, tokenize } from "@/lib/text-match";
@@ -29,12 +30,25 @@ export interface Decision {
   candidates: GeoCandidate[];
 }
 
-/** How much of the typed name appears in the result label, 0..1. */
-export function relevance(query: string, label: string): number {
-  const words = tokenize(query).filter((word) => !GENERIC_WORDS.has(word));
+const STREET_WORDS = new Set(["רחוב", "רח", "שדרות", "שד", "דרך", "סמטת", "כיכר", "ככר"]);
+
+function queryWords(query: string): string[] {
+  return tokenize(query).filter((word) => !GENERIC_WORDS.has(word) && !STREET_WORDS.has(word) && !/^\d+[א-ת]?$/.test(word));
+}
+
+/** How closely the whole result label equals the typed text (ignoring house numbers), 0..1. Stricter than relevance. */
+export function directMatch(query: string, label: string): number {
+  const words = queryWords(query);
   if (words.length === 0) return 0;
   const name = label.split(",")[0] ?? label;
-  const direct = Math.max(similarity(words.join(" "), name), similarity(words.join(" "), label));
+  return Math.max(similarity(words.join(" "), name), similarity(words.join(" "), label));
+}
+
+/** How much of the typed name appears in the result label, 0..1. */
+export function relevance(query: string, label: string): number {
+  const words = queryWords(query);
+  if (words.length === 0) return 0;
+  const direct = directMatch(query, label);
   const labelKey = phraseSkeleton(label);
   const present = words.filter((word) => {
     const part = phraseSkeleton([word]);
@@ -68,6 +82,9 @@ export function scoreHit(query: string, hit: RawHit, context?: RankContext): num
     else if (nearest > 120) score -= 0.1;
   }
   if ((context?.cities ?? []).some((city) => city && hit.label.includes(city))) score += 0.06;
+  // The sheet names a city and the result is somewhere else: almost certainly a different place.
+  const named = cityOf(query);
+  if (named && !hit.label.replace(/[-–]/g, " ").includes(named)) score -= 0.3;
   return Math.max(0, Math.min(1, score));
 }
 
@@ -118,7 +135,7 @@ export function decideFromCandidates(ranked: (GeoCandidate & { reason?: string }
       candidates,
     };
   }
-  const exact = (top.confidence ?? 0) >= 0.9 && gap >= 0.2 && (top.reason === "normalized" || top.reason === "spelling");
+  const exact = (top.confidence ?? 0) >= 0.9 && gap >= 0.2 && (top.reason === "normalized" || top.reason === "spelling" || top.reason === "stripped");
   return {
     status: "ok",
     lat: top.lat,
