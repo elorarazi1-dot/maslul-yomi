@@ -1,5 +1,6 @@
 import { MISSING_VISION_MESSAGE } from "@/lib/camera-capture";
-import { parseStopSheet } from "@/lib/parser";
+import { expandAbbreviations } from "@/lib/hebrew-abbrev";
+import { interpretNote, parseStopSheet } from "@/lib/parser";
 import { parsePlaceList } from "@/lib/place-list";
 import { configuredVision } from "@/lib/providers";
 import { UNDERSTAND_PROMPT, parseSheet, type SheetMeta } from "@/lib/understand";
@@ -61,6 +62,7 @@ function fromModel(raw: string, warnings: string[]): { stops: StopDraft[]; extra
   try {
     parsed = parseSheet(raw);
   } catch {
+    console.error("sheet answer could not be parsed:", raw.slice(0, 240).replace(/\s+/g, " "));
     throw new VisionError("empty", "model answer was not a stop list");
   }
   if (parsed.stops.length === 0) throw new VisionError("empty");
@@ -69,8 +71,26 @@ function fromModel(raw: string, warnings: string[]): { stops: StopDraft[]; extra
   return { stops: parsed.stops, extractor: "llm", warnings, meta: parsed.meta };
 }
 
+/** Without the model, a sheet of several lines with phones and notes becomes one stop per line instead of one blob. */
+export function lineStops(text: string): StopDraft[] {
+  return text
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line, index) => {
+      const phone = /(?:\+?972|0)[\d\s-]{8,12}\d/.exec(line)?.[0] ?? "";
+      const note = /(?:עד|אחרי|לפני|בבוקר|בסוף)[^,;|]*/.exec(line)?.[0]?.trim() ?? "";
+      const place = expandAbbreviations(line.replace(phone, " ").replace(note, " ").replace(/[|;·]+/g, ",")).replace(/\s*,\s*(,\s*)*/g, ", ").replace(/^[\s,]+|[\s,]+$/g, "");
+      const interpreted = interpretNote(note);
+      return { id: `line-${index + 1}`, name: "", address: place, note, when: interpreted.when, window: interpreted.window, contact: "", phone: phone.trim() };
+    })
+    .filter((stop) => stop.address.length >= 2);
+}
+
 function heuristic(text: string): { stops: StopDraft[]; extractor: "heuristic" } {
-  const stops = parsePlaceList(text) ?? parseStopSheet(text);
+  let stops = parsePlaceList(text) ?? parseStopSheet(text);
+  const lines = text.split(/\n+/).filter((line) => line.trim()).length;
+  if (lines >= 3 && stops.length === 1) stops = lineStops(text);
   if (stops.length === 0) {
     throw new Error("לא נמצאו תחנות בטקסט. כתבו כל מקום או כתובת בשורה נפרדת.");
   }

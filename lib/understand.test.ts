@@ -82,3 +82,12 @@ describe("Hebrew abbreviations and offline classification", () => {
     expect(splitScripts("Tara טרה Dairy")).toEqual({ hebrew: "טרה", latin: "Tara Dairy" });
   });
 });
+
+describe("tolerant parsing", () => {
+  it("accepts a Hebrew acronym with an unescaped quote inside a JSON string", () => {
+    const raw = '{"sheet":{"region":"","cities":[]},"stops":[{"kind":"company_or_site","name":"אסם","region":"אזה"ת צפוני","city":"אשדוד"}]}';
+    const parsed = parseSheet(raw);
+    expect(parsed.stops[0].understanding?.city).toBe("אשדוד");
+    expect(parsed.stops[0].understanding?.region).toBe('אזה"ת צפוני');
+  });
+});

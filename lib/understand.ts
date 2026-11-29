@@ -18,7 +18,7 @@ Rules:
 - "sheet.region" is the common region of the sheet, "sheet.cities" the distinct cities written on it.
 - phone, contact person, free-text notes and time constraints ("עד 10:00", "בבוקר") are NOT part of name or street. Put the phone in "phone", the person in "contact", the free text verbatim in "note". A column of printed clock times is a schedule: ignore it.
 - "confidence" is how sure you are of the parse (0 to 1), not of the location. "raw" is the original text of the line.
-- Never refuse and never write "unknown". Do not invent stops. Skip unreadable lines.`;
+- Output valid JSON: escape any double quote inside a string (write אזה\\"ת). Write Hebrew text with Hebrew letters only (never Arabic-script look-alikes). Never refuse and never write "unknown". Do not invent stops. Skip unreadable lines.`;
 
 export interface SheetMeta {
   region: string;

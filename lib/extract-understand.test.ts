@@ -56,3 +56,15 @@ describe("pasted text goes through the same whole-sheet understanding as a photo
     expect(result.stops.length).toBe(2);
   });
 });
+
+describe("fallback without the model", () => {
+  it("makes one stop per line for a sheet with phones and notes", async () => {
+    const { lineStops } = await import("@/lib/extract");
+    const stops = lineStops('תנובה - מפעל נוף הגליל\nאסם, אזה"ת צפוני אשדוד, ת.ד. 55 בע"מ\nבן גוריון 5 נתניה, 09-8887766, עד 12:00');
+    expect(stops).toHaveLength(3);
+    expect(stops[1].address).toBe("אסם, אזור תעשייה צפוני אשדוד");
+    expect(stops[2].phone).toBe("09-8887766");
+    expect(stops[2].note).toContain("עד 12:00");
+    expect(stops[2].address).toBe("בן גוריון 5 נתניה");
+  });
+});

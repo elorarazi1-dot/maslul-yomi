@@ -80,7 +80,8 @@ const REASON_PENALTY: Record<string, number> = {
 };
 
 const GROUNDED_CAP = 0.85;
-const LLM_CAP = 0.79;
+// A model-proposed address nobody else confirms is shown as a weak suggestion, never as a likely match.
+const LLM_CAP = 0.5;
 
 /**
  * A model-suggested address that lands within 3 km of a map hit for the typed name (or the other way round)
@@ -104,7 +105,7 @@ export function scoreHit(query: string, hit: RawHit, context?: RankContext): num
   const reason = hit.reason ?? "original";
   const direct = relevance(query, hit.label);
   // A part of the text (or a stripped version) matching says little about the whole, so only full rewrites count.
-  const viaScore = hit.via && reason !== "part" && reason !== "stripped" ? relevance(hit.via, hit.label) * 0.92 : 0;
+  const viaScore = hit.via && reason !== "part" && reason !== "stripped" && reason !== "with-city" ? relevance(hit.via, hit.label) * 0.92 : 0;
   let score = Math.max(direct, viaScore) - (REASON_PENALTY[reason] ?? 0.05);
   // Two independent sources agree on where it is: that is stronger than how well the label reads.
   if (reason === "corroborated") score = Math.max(score, 0.88);

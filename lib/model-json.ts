@@ -14,10 +14,16 @@ export function extractJson(raw: string): unknown {
   const slice = cleaned.slice(start);
   const end = Math.max(slice.lastIndexOf("}"), slice.lastIndexOf("]"));
   if (end < 0) throw new Error("שירות הזיהוי לא החזיר רשימת תחנות. נסו שוב.");
+  const body = slice.slice(0, end + 1);
   try {
-    return JSON.parse(slice.slice(0, end + 1));
+    return JSON.parse(body);
   } catch {
-    throw new Error("שירות הזיהוי החזיר תשובה לא קריאה. נסו שוב.");
+    // A Hebrew acronym such as אזה"ת or בע"מ sometimes comes back with an unescaped quote inside a string.
+    try {
+      return JSON.parse(body.replace(/(?<=[א-ת])"(?=[א-ת])/g, '\\"'));
+    } catch {
+      throw new Error("שירות הזיהוי החזיר תשובה לא קריאה. נסו שוב.");
+    }
   }
 }
 
