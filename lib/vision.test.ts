@@ -1,7 +1,7 @@
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { extractStops } from "@/lib/extract";
-import { classifyStatus, rankGeminiModels, resetGeminiModelCache, runWithFallback, VisionError } from "@/lib/vision";
+import { classifyStatus, pickGeminiModels, rankGeminiModels, resetGeminiModelCache, runWithFallback, VisionError } from "@/lib/vision";
 
 describe("vision error handling", () => {
   afterEach(() => {
@@ -29,6 +29,13 @@ describe("vision error handling", () => {
         "models/gemini-3.5-flash",
       ]),
     ).toEqual(["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"]);
+  });
+
+  it("puts the fast stable models first and the newest flash versions last", () => {
+    const available = ["gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-flash-latest"];
+    expect(pickGeminiModels(available)).toEqual(["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest"]);
+    expect(pickGeminiModels(available, "gemini-3.8-flash")[0]).toBe("gemini-3.8-flash");
+    expect(pickGeminiModels(["gemini-3.8-flash", "gemini-3.7-flash"])).toEqual(["gemini-3.8-flash", "gemini-3.7-flash"]);
   });
 
   it("retries a busy model, then falls back to the next model", async () => {
@@ -88,7 +95,7 @@ describe("vision error handling", () => {
         usedModels.push(target.split("/models/")[1].split(":")[0]);
         expect((init?.headers as Record<string, string>)["x-goog-api-key"]).toBe("test");
         expect(target).not.toContain("key=");
-        if (target.includes("2.5-flash:")) return new Response("{}", { status: 503 });
+        if (target.includes("3.5-flash-lite:") || target.includes("2.5-flash:")) return new Response("{}", { status: 503 });
         return Response.json({
           candidates: [{ content: { parts: [{ text: '{"stops":[{"address":"ויצמן 52, כפר סבא","name":"מכולת ברק"}]}' }] } }],
         });

@@ -60,7 +60,8 @@ const SEVERITY: Record<VisionErrorKind, number> = {
   empty: 0,
 };
 
-const RETRYABLE = new Set<VisionErrorKind>(["busy", "timeout"]);
+// A timeout moves on to the next model right away; only an overloaded answer is worth one more try on the same model.
+const RETRYABLE = new Set<VisionErrorKind>(["busy"]);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface VisionImage {
@@ -75,7 +76,7 @@ interface Attempt {
 
 /** Try each attempt in order. Busy/timeouts are retried once with a pause before moving to the next one. */
 export async function runWithFallback(attempts: Attempt[], options?: { budgetMs?: number; pauseMs?: number }): Promise<string> {
-  const deadline = Date.now() + (options?.budgetMs ?? 80_000);
+  const deadline = Date.now() + (options?.budgetMs ?? 75_000);
   const pause = options?.pauseMs ?? 1500;
   let worst: VisionErrorKind = "unknown";
   let seen = false;
@@ -84,7 +85,7 @@ export async function runWithFallback(attempts: Attempt[], options?: { budgetMs?
       const left = deadline - Date.now();
       if (left < 3000) break;
       try {
-        return await attempt.run(AbortSignal.timeout(Math.min(30_000, left)));
+        return await attempt.run(AbortSignal.timeout(Math.min(20_000, left)));
       } catch (error) {
         const kind = errorKind(error);
         console.error(`vision attempt ${attempt.label} try ${tries + 1} failed: ${kind}`);
@@ -121,10 +122,12 @@ async function check(response: Response, label: string): Promise<void> {
 
 // ---------- Gemini ----------
 
-const FALLBACK_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-flash-lite-latest"];
+const FALLBACK_GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest"];
+/** Fast, stable models first. The newest "flash" versions were slow or overloaded in live tests, so they come last. */
+const PREFERRED_GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-latest"];
 let modelCache: { at: number; names: string[] } | null = null;
 
-/** Stable (non-preview) flash models the key can use, newest first, flash before flash-lite. */
+/** Stable (non-preview) flash models, newest first, flash before flash-lite. Used only when no preferred model exists. */
 export function rankGeminiModels(available: string[]): string[] {
   const parsed = available
     .map((name) => name.replace(/^models\//, ""))
@@ -133,6 +136,13 @@ export function rankGeminiModels(available: string[]): string[] {
     .map((item) => ({ name: item.name, version: Number(item.match[1]), lite: Boolean(item.match[2]) }));
   parsed.sort((a, b) => b.version - a.version || Number(a.lite) - Number(b.lite));
   return parsed.map((item) => item.name);
+}
+
+export function pickGeminiModels(available: string[], configured?: string): string[] {
+  const names = available.map((name) => name.replace(/^models\//, ""));
+  const preferred = PREFERRED_GEMINI_MODELS.filter((name) => names.includes(name));
+  const chain = [...(configured && names.includes(configured) ? [configured] : []), ...(preferred.length ? preferred : rankGeminiModels(names))];
+  return [...new Set(chain)].slice(0, 4);
 }
 
 export function resetGeminiModelCache(): void {
@@ -156,18 +166,13 @@ export async function listGeminiModels(): Promise<string[]> {
 
 export async function geminiModelChain(): Promise<string[]> {
   const configured = process.env.GEMINI_MODEL?.trim();
-  let chain: string[];
   try {
-    const available = await listGeminiModels();
-    const ranked = rankGeminiModels(available);
-    const usable = ranked.length ? ranked : FALLBACK_GEMINI_MODELS.filter((name) => available.includes(name));
-    chain = [...(configured && available.includes(configured) ? [configured] : []), ...usable];
+    const chain = pickGeminiModels(await listGeminiModels(), configured);
+    if (chain.length) return chain;
   } catch (error) {
     console.error("gemini model list failed", error instanceof Error ? error.message : error);
-    chain = [...(configured ? [configured] : []), ...FALLBACK_GEMINI_MODELS];
   }
-  const unique = [...new Set(chain)];
-  return (unique.length ? unique : FALLBACK_GEMINI_MODELS).slice(0, 4);
+  return [...new Set([...(configured ? [configured] : []), ...FALLBACK_GEMINI_MODELS])].slice(0, 4);
 }
 
 function geminiAttempt(model: string, image: VisionImage, instruction: string): Attempt {
