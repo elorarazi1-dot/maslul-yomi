@@ -30,6 +30,14 @@ export interface Decision {
   candidates: GeoCandidate[];
 }
 
+/** True when the label mentions the settlement, tolerating spelling variants (קרית/קריית, ו/י). */
+export function labelHasSettlement(label: string, settlement: string): boolean {
+  const plain = label.replace(/[-–]/g, " ");
+  if (plain.includes(settlement)) return true;
+  const key = phraseSkeleton(tokenize(settlement));
+  return key.length >= 3 && phraseSkeleton(tokenize(plain)).includes(key);
+}
+
 const STREET_WORDS = new Set(["רחוב", "רח", "שדרות", "שד", "דרך", "סמטת", "כיכר", "ככר"]);
 
 function queryWords(query: string): string[] {
@@ -85,7 +93,7 @@ export function scoreHit(query: string, hit: RawHit, context?: RankContext): num
   if ((context?.cities ?? []).some((city) => city && hit.label.includes(city))) score += 0.06;
   // The sheet names a city and the result is somewhere else: almost certainly a different place.
   const named = namedSettlement(query);
-  if (named && !hit.label.replace(/[-–]/g, " ").includes(named)) score -= 0.3;
+  if (named && !labelHasSettlement(hit.label, named)) score -= 0.3;
   // A name suggested by the model is never trusted on its own: the user confirms it.
   const cap = reason === "llm" ? 0.79 : 1;
   return Math.max(0, Math.min(cap, score));

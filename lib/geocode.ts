@@ -1,7 +1,7 @@
 import { addressQueries, classifyResults, lookupKnown, normalizeAddress } from "@/lib/address";
 import { GENERIC_WORDS, lookupGazetteer } from "@/lib/gazetteer";
 import { haversineKm, inIsrael, ISRAEL_BBOX } from "@/lib/geo";
-import { decideFromCandidates, directMatch, rankCandidates, relevance, type RawHit, type RankContext } from "@/lib/candidates";
+import { decideFromCandidates, directMatch, labelHasSettlement, rankCandidates, relevance, type RawHit, type RankContext } from "@/lib/candidates";
 import { namedSettlement } from "@/lib/cities";
 import { spellFix } from "@/lib/place-list";
 import { buildVariants, type Variant } from "@/lib/query-variants";
@@ -143,6 +143,9 @@ export async function deepenGeocode(query: string, quick: GeocodeOutcome, option
   try {
     const deep = await deepSearch(query, options);
     if (deep.status === "ok") return deep;
+    // The quick guess is in a different settlement than the sheet names: the extended result is more honest.
+    const named = namedSettlement(query);
+    if (quick.status === "ok" && quick.lowConfidence && named && !labelHasSettlement(quick.label, named)) return deep;
     if (deep.status === "ambiguous" && quick.status !== "ok") return deep;
     if (deep.status === "ambiguous" && quick.status === "ok") return { ...quick, candidates: mergeCandidates(quick.candidates, deep.candidates) };
   } catch (error) {
@@ -216,6 +219,11 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
   // A result that is just the settlement itself is a rough starting point, not the place; say so.
   const settlement = namedSettlement(query);
   if (settlement) {
+    // The sheet names a settlement: options somewhere else are noise, not alternatives.
+    if (decision.status === "ambiguous") {
+      const local = decision.candidates.filter((item) => labelHasSettlement(item.label, settlement));
+      decision = { ...decision, candidates: local, status: local.length ? "ambiguous" : "missing" };
+    }
     decision = {
       ...decision,
       candidates: decision.candidates.map((item) =>
@@ -262,8 +270,13 @@ function nearestCenter(points?: LatLng[]): LatLng | undefined {
 
 /** For place names (no street number), a result whose name does not resemble the query is only a guess. */
 function markRelevance(query: string, outcome: GeocodeOutcome): GeocodeOutcome {
-  if (outcome.status !== "ok" || outcome.lowConfidence || /\d/.test(query)) return outcome;
+  if (outcome.status !== "ok" || outcome.lowConfidence) return outcome;
   if (outcome.source === "google") return outcome;
+  const named = namedSettlement(query);
+  if (named && !labelHasSettlement(outcome.label, named)) {
+    return { ...outcome, lowConfidence: true, note: `המקום שנמצא לא נמצא ב${named}. בדקו שזה המקום הנכון.` };
+  }
+  if (/\d/.test(query)) return outcome;
   if (relevance(query, outcome.label) >= 0.6) return outcome;
   return {
     ...outcome,

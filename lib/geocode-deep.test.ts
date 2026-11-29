@@ -121,6 +121,19 @@ describe("extended search when the quick chain finds nothing", () => {
     // Either the user is asked to pick the city centre, or a rough match is flagged for confirmation: never a silent "ok".
     expect(outcome.status === "ambiguous" || outcome.lowConfidence === true).toBe(true);
     expect(outcome.candidates.length).toBeGreaterThan(0);
+    expect(outcome.candidates.every((item) => item.label.includes("ערד"))).toBe(true);
+  });
+
+  it("does not offer same-named places in other settlements as alternatives", async () => {
+    stubFetch((url) => {
+      if (url.hostname.includes("photon")) return { features: [] };
+      const q = url.searchParams.get("q") ?? "";
+      if (q === "נתיבות") return nominatimHit("נתיבות, ישראל", 31.42, 34.59);
+      return q.includes("נתיבות") ? nominatimHit("אזור תעשיה חצב, דרום השרון, ישראל", 32.2, 34.9) : [];
+    });
+    const outcome = await run(geocodeAddress("אזור תעשיה נתיבות", { deep: true, refresh: true, deadline: Date.now() + 60_000 }));
+    expect(outcome.candidates.some((item) => item.label.includes("חצב"))).toBe(false);
+    expect(outcome.lat === null || Math.abs((outcome.lat ?? 0) - 31.42) < 0.1).toBe(true);
   });
 
   it("only schedules the extended search for unsettled results", () => {
