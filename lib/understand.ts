@@ -12,6 +12,7 @@ Rules:
 - One entry per stop line, in sheet order. If several places are run together on one line, split them into separate stops. "role" is "start" or "end" only when the sheet explicitly labels a departure or final point; otherwise "stop".
 - "kind": "street_address" = a street (usually with a house number) and a city and NO business name; "company_or_site" = only a company, factory, warehouse, base, park, industrial zone, kibbutz/moshav or other named site and NO street; "mixed" = a name and a street address on the same line.
 - "name": the company or site exactly as written, without legal suffixes such as בע"מ. Keep English or mixed Hebrew/English names as they are. Fix a typo only when you are certain.
+- A company inside an industrial zone or park ("אלביט מערכות, אזה"ת מת"ם חיפה"): "name" is only the company, and the zone goes to "region" ("אזור תעשייה מת"ם"), never into "name".
 - "street" and "house_number" separately. Expand abbreviations: אזה"ת = אזור תעשייה, רח' = רחוב, ת"א = תל אביב. A P.O. box (ת.ד.) is not a street: put it in "note".
 - "city": the city or settlement written for that stop. When it is missing and the other lines of the sheet clearly share one region or city, write the most likely city and set "city_inferred" to true. Never invent a city when unsure; leave it empty and use "region" for a hint such as "השרון" or "אזור תעשייה ברקן".
 - "sheet.region" is the common region of the sheet, "sheet.cities" the distinct cities written on it.
@@ -51,10 +52,18 @@ function deriveKind(declared: StopKind | null, u: { name: string; street: string
   return { kind: declared ?? guess, agrees: true };
 }
 
+/** "אלביט מערכות - אזור תעשייה מת"ם" -> the company, and the zone as a region hint. */
+export function splitNameAndZone(name: string): { name: string; zone: string } {
+  const match = /^(.+?)\s*[-–,|]\s*((?:אזור תעשייה|אזור תעשיה|פארק|אזה"ת)\s.+)$/.exec(name);
+  if (!match) return { name, zone: "" };
+  return { name: match[1].trim(), zone: expandAbbreviations(match[2]) };
+}
+
 export function understandingFromRow(row: unknown): StopUnderstanding | null {
   const r = row && typeof row === "object" ? (row as Record<string, unknown>) : null;
   if (!r) return null;
-  const name = stripCompanySuffix(textField(r.name));
+  const split = splitNameAndZone(stripCompanySuffix(textField(r.name)));
+  const name = split.name;
   const street = expandAbbreviations(textField(r.street));
   const houseNumber = textField(r.house_number ?? r.houseNumber).replace(/[^\dא-ת/-]/g, "");
   const city = expandAbbreviations(textField(r.city));
@@ -69,7 +78,7 @@ export function understandingFromRow(row: unknown): StopUnderstanding | null {
     houseNumber,
     city,
     cityInferred: r.city_inferred === true && Boolean(city),
-    region: textField(r.region),
+    region: textField(r.region) || split.zone,
     confidence,
     raw,
   };

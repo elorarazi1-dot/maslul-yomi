@@ -23,6 +23,12 @@ describe("whole-sheet understanding", () => {
     expect(parsed.meta).toMatchObject({ region: "השרון", cities: ["כפר סבא"] });
   });
 
+  it("keeps the company and the industrial zone apart", () => {
+    const parsed = parseSheet(sheet([{ kind: "company_or_site", name: 'אלביט מערכות - אזה"ת מת"ם', city: "חיפה" }]));
+    expect(parsed.stops[0].understanding?.name).toBe("אלביט מערכות");
+    expect(parsed.stops[0].understanding?.region).toBe('אזור תעשייה מת"ם');
+  });
+
   it("trusts the fields over a wrong kind label", () => {
     const parsed = parseSheet(sheet([{ kind: "company_or_site", name: "", street: "הנשיא", house_number: "3", city: "הרצליה" }]));
     expect(parsed.stops[0].understanding?.kind).toBe("street_address");
