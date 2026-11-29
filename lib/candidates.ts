@@ -104,7 +104,7 @@ export function rankCandidates(query: string, hits: RawHit[], context?: RankCont
     .sort((a, b) => b.confidence - a.confidence);
   const kept: typeof scored = [];
   for (const item of scored) {
-    if (kept.every((other) => haversineKm(other.hit, item.hit) > 1)) kept.push(item);
+    if (kept.every((other) => haversineKm(other.hit, item.hit) > (other.hit.label === item.hit.label ? 6 : 1))) kept.push(item);
   }
   return kept.slice(0, limit).map(({ hit, confidence }) => ({
     lat: hit.lat,

@@ -47,15 +47,20 @@ function stripNumber(text: string): string {
   return text.replace(/\s+\d{1,4}[א-ת]?(?=\s*,|\s*$)/g, "").replace(/\s+/g, " ").trim();
 }
 
+const KIND_WORDS = new Set(["קיבוץ", "קבוצת", "מושב", "מועצה", "אזורית", "ישוב", "יישוב"]);
+
 const KNOWN_NAMES = [...allSettlementNames(), ...GAZETTEER.flatMap((place) => place.aliases)];
 
 /** Known names that look like a window of the text (spelling errors, different transliteration). */
-export function similarKnownNames(window: string[], limit = 2, minSimilarity = 0.6): string[] {
-  const key = phraseSkeleton(window.filter((token) => !GENERIC_WORDS.has(token)));
+export function similarKnownNames(window: string[], limit = 2, minSimilarity = 0.7): string[] {
+  const core = (words: string[]) => words.filter((token) => !GENERIC_WORDS.has(token) && !KIND_WORDS.has(token));
+  const typed = core(window);
+  const key = phraseSkeleton(typed);
   if (key.length < 4) return [];
   const scored: { name: string; score: number }[] = [];
   for (const name of KNOWN_NAMES) {
-    const score = similarity(name, window.join(" "));
+    // Compare the distinctive part only: "קיבוץ X" must not match "קבוצת Y" because of the shared kind word.
+    const score = similarity(core(name.split(" ")).join(" "), typed.join(" "));
     if (score >= minSimilarity && score < 1) scored.push({ name, score });
   }
   scored.sort((a, b) => b.score - a.score);

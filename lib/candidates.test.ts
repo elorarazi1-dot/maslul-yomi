@@ -8,6 +8,10 @@ describe("fuzzy name variants", () => {
     expect(similarKnownNames(["נטיבות"])).toContain("נתיבות");
   });
 
+  it("does not call two different kibbutzim similar because they share the word קיבוץ", () => {
+    expect(similarKnownNames(["קיבוץ", "עינת"])).not.toContain("קבוצת יבנה");
+  });
+
   it("builds spelling, similar-name and with-city variants without duplicates", () => {
     const variants = buildVariants("טרה נטיבות");
     const queries = variants.map((variant) => variant.query);

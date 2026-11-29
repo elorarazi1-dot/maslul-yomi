@@ -213,12 +213,24 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
   }
 
   let decision = decide();
+  // A result that is just the settlement itself is a rough starting point, not the place; say so.
+  const settlement = namedSettlement(query);
+  if (settlement) {
+    decision = {
+      ...decision,
+      candidates: decision.candidates.map((item) =>
+        item.label.split(",")[0].trim() === settlement
+          ? { ...item, label: `${settlement} (מרכז העיר, מיקום משוער)`, area: settlement }
+          : item,
+      ),
+    };
+  }
   // Still nothing settled and the sheet names a city: offer the city centre as a rough starting point.
   const city = namedSettlement(query);
   if (decision.status !== "ok" && city && timeLeft() > 2500) {
     try {
       const [center] = await nominatimSlot(() => nominatimSearch(city, undefined));
-      if (center && inIsrael(center) && decision.candidates.every((item) => haversineKm(item, center) > 3)) {
+      if (center && inIsrael(center) && decision.candidates.every((item) => haversineKm(item, center) > 3 && !item.label.includes("מרכז העיר"))) {
         decision = {
           ...decision,
           status: "ambiguous",
