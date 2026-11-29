@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorBanner } from "@/components/error-banner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -12,6 +12,7 @@ import type { GeocodeOutcome } from "@/lib/geocode";
 import { api } from "@/lib/client-api";
 import { inIsrael } from "@/lib/geo";
 import { interpretNote } from "@/lib/parser";
+import { candidateTitle, confidenceLabel, mapHintLink, problemsView } from "@/lib/problems";
 import type { GeoCandidate, LatLng, PlaceFix, ReviewPayload, StopLocation, WhenHint } from "@/lib/types";
 
 const PinMap = dynamic(() => import("@/components/route-map").then((mod) => mod.PinMap), { ssr: false });
@@ -30,7 +31,20 @@ export function ReviewPanel({
   const [pinFor, setPinFor] = useState<string | null>(null);
   const [pin, setPin] = useState<LatLng | null>(null);
   const [pinError, setPinError] = useState("");
-  const problems = review.stops.filter((stop) => stop.geoStatus !== "ok" || stop.lowConfidence).length;
+  const [showAll, setShowAll] = useState(false);
+  const view = problemsView(review);
+  const hadProblems = useRef(!view.ready);
+  const visibleStops = showAll ? review.stops.map((stop, index) => ({ stop, index })) : view.problems;
+
+  // Once the last problem is fixed, carry on to the route calculation without another tap.
+  useEffect(() => {
+    if (!view.ready) {
+      hadProblems.current = true;
+    } else if (hadProblems.current) {
+      hadProblems.current = false;
+      onCompute();
+    }
+  }, [view.ready, onCompute]);
 
   function updateStop(id: string, patch: Partial<StopLocation>) {
     onChange({
@@ -39,7 +53,7 @@ export function ReviewPanel({
     });
   }
 
-  async function geocodeStop(stop: StopLocation) {
+  async function geocodeStop(stop: StopLocation, deep = false) {
     updateStop(stop.id, { geoStatus: "missing", geoLabel: "מחפשים…" });
     const hint =
       review.start.lat != null && review.start.lng != null
@@ -47,7 +61,8 @@ export function ReviewPanel({
         : undefined;
     const result = await api<GeocodeOutcome>("/api/geocode", {
       method: "POST",
-      body: JSON.stringify({ address: stop.address, refresh: true, hint }),
+      body: JSON.stringify({ address: stop.address, refresh: true, hint, deep }),
+      timeoutMs: deep ? 50_000 : undefined,
     });
     if (!result.ok) {
       updateStop(stop.id, { geoStatus: "missing", geoLabel: result.error, lat: null, lng: null, candidates: [] });
@@ -67,7 +82,8 @@ export function ReviewPanel({
   async function geocodePlace(which: "start" | "end", label: string) {
     const result = await api<GeocodeOutcome>("/api/geocode", {
       method: "POST",
-      body: JSON.stringify({ address: label, refresh: true }),
+      body: JSON.stringify({ address: label, refresh: true, deep: true }),
+      timeoutMs: 50_000,
     });
     const current = review[which];
     const next: PlaceFix = result.ok
@@ -114,30 +130,29 @@ export function ReviewPanel({
 
   return (
     <div className="mx-auto max-w-3xl pb-28">
-      <p className="text-sm text-muted">
-        {review.extractor === "llm"
-          ? "התחנות פוענחו מהתמונה. בדקו כל שורה לפני החישוב."
-          : "התחנות פוענחו מהטקסט. בדקו כל שורה לפני החישוב."}
+      <h2 className="text-2xl font-semibold">{view.ready ? "הכול זוהה" : "צריך עזרה בכמה מקומות"}</h2>
+      <p className="mt-1 text-sm text-muted">
+        {view.ready
+          ? "אפשר להמשיך לחישוב המסלול."
+          : "לא היינו בטוחים במקומות האלה אחרי חיפוש מורחב. בחרו את המקום הנכון, תקנו את השם או סמנו על המפה. שאר העצירות כבר מוכנות."}
       </p>
-      <h2 className="mt-1 text-2xl font-semibold">בדיקת התחנות</h2>
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-sm font-medium">
+        {view.resolvedCount > 0 ? <span className="rounded-full bg-ok-bg px-3 py-1 text-ok">✓ {view.summary}</span> : null}
+        {view.problemSummary ? <span className="rounded-full bg-warn-bg px-3 py-1 text-warn">{view.problemSummary}</span> : null}
+      </div>
       {review.warnings.map((warning) => (
         <p key={warning} className="mt-3 rounded-xl bg-warn-bg px-3 py-2 text-sm font-medium text-warn">
           {warning}
         </p>
       ))}
-      {problems > 0 ? (
-        <p className="mt-3 rounded-xl bg-warn-bg px-3 py-2 text-sm font-medium text-warn">
-          {problems === 1 ? "תחנה אחת בלי מיקום ודאי." : `${problems} תחנות בלי מיקום ודאי.`} אשרו את המיקום, תקנו את הכתובת, בחרו מועמד, או סמנו על המפה.
-        </p>
-      ) : null}
 
       <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        <PlaceCard title="נקודת יציאה" place={review.start} onLabel={(label) => onChange({ ...review, start: { ...review.start, label } })} onBlur={() => geocodePlace("start", review.start.label)} onPick={(candidate) => choose("start", candidate)} onPin={() => openPin("start")} />
-        <PlaceCard title="נקודת סיום" place={review.end} onLabel={(label) => onChange({ ...review, end: { ...review.end, label } })} onBlur={() => geocodePlace("end", review.end.label)} onPick={(candidate) => choose("end", candidate)} onPin={() => openPin("end")} />
+        {showAll || view.startProblem ? <PlaceCard title="נקודת יציאה" place={review.start} onLabel={(label) => onChange({ ...review, start: { ...review.start, label } })} onBlur={() => geocodePlace("start", review.start.label)} onPick={(candidate) => choose("start", candidate)} onPin={() => openPin("start")} /> : null}
+        {showAll || view.endProblem ? <PlaceCard title="נקודת סיום" place={review.end} onLabel={(label) => onChange({ ...review, end: { ...review.end, label } })} onBlur={() => geocodePlace("end", review.end.label)} onPick={(candidate) => choose("end", candidate)} onPin={() => openPin("end")} /> : null}
       </div>
 
       <div className="mt-4 space-y-3">
-        {review.stops.map((stop, index) => (
+        {visibleStops.map(({ stop, index }) => (
           <article key={stop.id} className="rounded-3xl border border-line bg-paper p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h3 className="font-semibold">תחנה {index + 1}</h3>
@@ -216,15 +231,21 @@ export function ReviewPanel({
               </div>
               </div>
             </details>
-            <GeoStatus stop={stop} onPick={(candidate) => choose(stop.id, candidate)} onPin={() => openPin(stop.id)} onRetry={() => geocodeStop(stop)} />
+            <GeoStatus stop={stop} onPick={(candidate) => choose(stop.id, candidate)} onPin={() => openPin(stop.id)} onRetry={() => geocodeStop(stop, true)} />
           </article>
         ))}
       </div>
 
+      {view.resolvedCount > 0 || review.stops.length > 0 ? (
+        <Button type="button" variant="ghost" className="mt-3 w-full" onClick={() => setShowAll((value) => !value)}>
+          {showAll ? "הצג רק מה שדורש בדיקה" : `הצג את כל העצירות (${view.total})`}
+        </Button>
+      ) : null}
+
       <Button
         type="button"
         variant="outline"
-        className="mt-4 w-full"
+        className="mt-2 w-full"
         onClick={() =>
           onChange({
             ...review,
@@ -377,7 +398,7 @@ function GeoStatus({
       {stop.geoStatus !== "ok" || stop.lowConfidence ? (
         <div className="mt-2 flex flex-wrap gap-2">
           <Button type="button" variant="outline" onClick={onRetry}>
-            חפשו שוב
+            חיפוש מורחב
           </Button>
           <Button type="button" variant="outline" onClick={onPin}>
             סמן על המפה
@@ -391,8 +412,8 @@ function GeoStatus({
 function StatusLine({ status, label }: { status: string; label?: string }) {
   if (status === "ok") return <p className="mt-2 text-sm text-ok">נמצא במפה{label ? `: ${label}` : ""}</p>;
   if (label === "מחפשים…") return <p className="mt-2 text-sm text-muted">מחפשים את הכתובת…</p>;
-  if (status === "ambiguous") return <p className="mt-2 text-sm font-medium text-warn">יש כמה התאמות. בחרו את הנכונה.</p>;
-  return <p className="mt-2 text-sm font-medium text-warn">הכתובת לא נמצאה בוודאות. תקנו אותה או סמנו נקודה.</p>;
+  if (status === "ambiguous") return <p className="mt-2 text-sm font-medium text-warn">לא בטוחים איזה מקום הכוונה. בחרו את המתאים:</p>;
+  return <p className="mt-2 text-sm font-medium text-warn">לא מצאנו את המקום הזה. תקנו את השם (אפשר להוסיף עיר) ולחצו על ״חיפוש מורחב״, או סמנו נקודה במפה.</p>;
 }
 
 function CandidateList({
@@ -407,11 +428,28 @@ function CandidateList({
   if (candidates.length < (always ? 1 : 2)) return null;
   return (
     <div className="mt-2 flex flex-col gap-2">
-      {candidates.map((candidate) => (
-        <Button key={`${candidate.lat},${candidate.lng},${candidate.label}`} type="button" variant="outline" onClick={() => onPick(candidate)}>
-          {candidate.label}
-        </Button>
-      ))}
+      {candidates.map((candidate) => {
+        const { name, area } = candidateTitle(candidate);
+        const level = confidenceLabel(candidate.confidence);
+        return (
+          <div key={`${candidate.lat},${candidate.lng},${candidate.label}`} className="flex items-stretch gap-2">
+            <Button type="button" variant="outline" className="h-auto min-h-12 flex-1 flex-col items-start gap-0 py-2 text-start" onClick={() => onPick(candidate)}>
+              <span className="font-semibold">{name}</span>
+              {area || level ? (
+                <span className="text-xs font-normal text-muted">{[area, level].filter(Boolean).join(" · ")}</span>
+              ) : null}
+            </Button>
+            <a
+              href={mapHintLink(candidate)}
+              target="_blank"
+              rel="noreferrer"
+              className="flex min-w-14 items-center justify-center rounded-xl border border-line px-3 text-sm text-muted"
+            >
+              מפה
+            </a>
+          </div>
+        );
+      })}
     </div>
   );
 }

@@ -17,6 +17,7 @@ Rules:
 - Keep time words inside the note when they were written as a note, for example "רק אחרי 12:00", "עד 10:00", "בבוקר", "בסוף היום". Do not invent a separate time field.
 - "address" is a full navigable Israeli address: street, number when visible, and city. Hebrew. When the sheet only gives a place name (a base, factory, park, moshav), put that place name in "address" as written.
 - "name" is the customer or business. "contact" is a person to call, when one is written. "phone" is the phone as written.
+- Never refuse and never write "unknown". If you cannot tell the full address, put the most specific place text you can read (site, company, base, settlement) in "address" exactly as written.
 - Do not invent stops. Skip unreadable lines.`;
 
 export async function extractStops(input: {
@@ -54,7 +55,8 @@ export async function extractStops(input: {
         throw new VisionError("empty", "model answer was not a stop list");
       }
       if (stops.length === 0) throw new VisionError("empty");
-      return { stops, extractor: "llm", warnings };
+      // A stop the model could not place still has a name or description: search by that.
+      return { stops: stops.map((stop) => (stop.address ? stop : { ...stop, address: stop.name })), extractor: "llm", warnings };
     } catch (error) {
       if (text) {
         warnings.push("זיהוי התמונה נכשל, ולכן השתמשנו בטקסט שהודבק.");

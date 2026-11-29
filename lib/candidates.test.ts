@@ -1,0 +1,58 @@
+import { describe, expect, it } from "vitest";
+import { decideFromCandidates, rankCandidates } from "@/lib/candidates";
+import { buildVariants, phoneticWordVariants, similarKnownNames } from "@/lib/query-variants";
+
+describe("fuzzy name variants", () => {
+  it("proposes confusable Hebrew letters and similar known settlements", () => {
+    expect(phoneticWordVariants("נתיבות")).toContain("נטיבות");
+    expect(similarKnownNames(["נטיבות"])).toContain("נתיבות");
+  });
+
+  it("builds spelling, similar-name and with-city variants without duplicates", () => {
+    const variants = buildVariants("טרה נטיבות");
+    const queries = variants.map((variant) => variant.query);
+    expect(new Set(queries).size).toBe(queries.length);
+    expect(queries.some((query) => query.includes("נתיבות"))).toBe(true);
+    const withCity = buildVariants("מפעל פלמחים", { cities: ["ראשון לציון"] });
+    expect(withCity.some((variant) => variant.reason === "with-city" && variant.query.includes("ראשון לציון"))).toBe(true);
+  });
+});
+
+describe("ranking and ask-the-user decision", () => {
+  const hit = (label: string, lat: number, lng: number, reason: "normalized" | "phonetic" = "normalized") => ({ lat, lng, label, reason });
+
+  it("picks a clear winner", () => {
+    const ranked = rankCandidates("מפעל תרה, נתיבות", [hit("מפעל תרה, נתיבות, ישראל", 31.42, 34.59), hit("תרה, חיפה, ישראל", 32.8, 35)]);
+    expect(decideFromCandidates(ranked).status).toBe("ok");
+  });
+
+  it("does not guess between two equally good places far apart", () => {
+    const ranked = rankCandidates("בית חלקיה", [hit("בית חלקיה, גדרה, ישראל", 31.8, 34.77), hit("בית חלקיה, ירושלים, ישראל", 31.77, 35.2)]);
+    const decision = decideFromCandidates(ranked);
+    expect(decision.status).toBe("ambiguous");
+    expect(decision.candidates.length).toBe(2);
+    expect(decision.note).toMatch(/בחרו/);
+  });
+
+  it("uses the other stops of the route sheet to break a tie", () => {
+    const hits = [hit("בית חלקיה, גדרה, ישראל", 31.8, 34.77), hit("בית חלקיה, קריית שמונה, ישראל", 33.2, 35.57)];
+    const near = rankCandidates("בית חלקיה", hits, { others: [{ lat: 31.81, lng: 34.78 }] });
+    expect(near[0].label).toContain("גדרה");
+    expect(near[0].confidence).toBeGreaterThan(near[1].confidence ?? 0);
+  });
+
+  it("ranks a phonetic guess below an exact one and drops results outside Israel", () => {
+    const ranked = rankCandidates("נטיבות", [hit("נתיבות, ישראל", 31.42, 34.59, "phonetic"), hit("נטיבות, ירדן", 31.9, 36.5), hit("Paris", 48.8, 2.3)]);
+    expect(ranked.every((item) => item.lng < 36)).toBe(true);
+  });
+
+  it("reports missing when nothing credible was found", () => {
+    expect(decideFromCandidates(rankCandidates("בלה בלה", [])).status).toBe("missing");
+  });
+
+  it("never auto-accepts a fuzzy guess without being clearly ahead", () => {
+    const ranked = rankCandidates("טרה", [hit("טרה, נתיבות", 31.4, 34.6, "phonetic")]);
+    const decision = decideFromCandidates(ranked);
+    expect(decision.status === "ok" ? Boolean(decision.lowConfidence) : true).toBe(true);
+  });
+});

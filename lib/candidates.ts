@@ -1,0 +1,131 @@
+import { GENERIC_WORDS } from "@/lib/gazetteer";
+import { haversineKm, inIsrael } from "@/lib/geo";
+import { phraseSkeleton, similarity, tokenize } from "@/lib/text-match";
+import type { VariantReason } from "@/lib/query-variants";
+import type { GeoCandidate, LatLng } from "@/lib/types";
+
+export interface RawHit {
+  lat: number;
+  lng: number;
+  label: string;
+  /** How the search string that found this hit was derived from the user's text. */
+  reason?: VariantReason | "original";
+  via?: string;
+}
+
+export interface RankContext {
+  /** Locations of the other stops that were already resolved. */
+  others?: LatLng[];
+  cities?: string[];
+}
+
+export interface Decision {
+  status: "ok" | "ambiguous" | "missing";
+  lat: number | null;
+  lng: number | null;
+  label: string;
+  lowConfidence?: boolean;
+  note?: string;
+  candidates: GeoCandidate[];
+}
+
+/** How much of the typed name appears in the result label, 0..1. */
+export function relevance(query: string, label: string): number {
+  const words = tokenize(query).filter((word) => !GENERIC_WORDS.has(word));
+  if (words.length === 0) return 0;
+  const name = label.split(",")[0] ?? label;
+  const direct = Math.max(similarity(words.join(" "), name), similarity(words.join(" "), label));
+  const labelKey = phraseSkeleton(label);
+  const present = words.filter((word) => {
+    const part = phraseSkeleton([word]);
+    return part.length >= 2 && labelKey.includes(part);
+  }).length;
+  return Math.max(direct, present / words.length);
+}
+
+const REASON_PENALTY: Record<string, number> = {
+  original: 0,
+  normalized: 0,
+  spelling: 0,
+  stripped: 0.02,
+  part: 0.06,
+  "with-city": 0.02,
+  "similar-name": 0.05,
+  phonetic: 0.1,
+  llm: 0.05,
+};
+
+export function scoreHit(query: string, hit: RawHit, context?: RankContext): number {
+  const reason = hit.reason ?? "original";
+  const direct = relevance(query, hit.label);
+  const viaScore = hit.via ? relevance(hit.via, hit.label) * 0.92 : 0;
+  let score = Math.max(direct, viaScore) - (REASON_PENALTY[reason] ?? 0.05);
+  const others = context?.others ?? [];
+  if (others.length) {
+    const nearest = Math.min(...others.map((point) => haversineKm(point, hit)));
+    if (nearest <= 15) score += 0.1;
+    else if (nearest <= 40) score += 0.05;
+    else if (nearest > 120) score -= 0.1;
+  }
+  if ((context?.cities ?? []).some((city) => city && hit.label.includes(city))) score += 0.06;
+  return Math.max(0, Math.min(1, score));
+}
+
+function areaOf(label: string): string {
+  const parts = label.split(",").map((part) => part.trim()).filter(Boolean);
+  return parts.slice(1, 3).join(", ");
+}
+
+/** Score, drop foreign and duplicate hits (within 1 km), best first. */
+export function rankCandidates(query: string, hits: RawHit[], context?: RankContext, limit = 6): (GeoCandidate & { reason?: string })[] {
+  const scored = hits
+    .filter((hit) => Number.isFinite(hit.lat) && Number.isFinite(hit.lng) && inIsrael(hit))
+    .map((hit) => ({ hit, confidence: scoreHit(query, hit, context) }))
+    .sort((a, b) => b.confidence - a.confidence);
+  const kept: typeof scored = [];
+  for (const item of scored) {
+    if (kept.every((other) => haversineKm(other.hit, item.hit) > 1)) kept.push(item);
+  }
+  return kept.slice(0, limit).map(({ hit, confidence }) => ({
+    lat: hit.lat,
+    lng: hit.lng,
+    label: hit.label,
+    confidence: Math.round(confidence * 100) / 100,
+    area: areaOf(hit.label) || undefined,
+    reason: hit.reason,
+  }));
+}
+
+/**
+ * Pick a winner only when it is clearly the best. Otherwise return the top options for the user to choose
+ * and never guess.
+ */
+export function decideFromCandidates(ranked: (GeoCandidate & { reason?: string })[]): Decision {
+  const options = ranked.filter((item) => (item.confidence ?? 0) >= 0.35).slice(0, 5);
+  const top = options[0];
+  if (!top) return { status: "missing", lat: null, lng: null, label: "", candidates: [] };
+  const second = options[1];
+  const gap = second ? (top.confidence ?? 0) - (second.confidence ?? 0) : 1;
+  const strong = (top.confidence ?? 0) >= 0.8 && gap >= 0.15;
+  const candidates: GeoCandidate[] = options.map(({ lat, lng, label, confidence, area }) => ({ lat, lng, label, confidence, area }));
+  if (!strong) {
+    return {
+      status: "ambiguous",
+      lat: null,
+      lng: null,
+      label: "",
+      note: "לא בטוחים איזה מקום הכוונה. בחרו את המתאים.",
+      candidates,
+    };
+  }
+  const exact = (top.confidence ?? 0) >= 0.9 && gap >= 0.2 && (top.reason === "normalized" || top.reason === "spelling");
+  return {
+    status: "ok",
+    lat: top.lat,
+    lng: top.lng,
+    label: top.label,
+    lowConfidence: exact ? undefined : true,
+    note: exact ? undefined : "נמצא בחיפוש מורחב לפי שם דומה. אשרו שזה המקום הנכון.",
+    candidates,
+  };
+}

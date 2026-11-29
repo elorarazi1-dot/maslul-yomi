@@ -1,5 +1,6 @@
 import { buildExplanation } from "@/lib/explain";
-import { confirmAddress, geocodeAddress, geocodeMany } from "@/lib/geocode";
+import { cityOf } from "@/lib/cities";
+import { confirmAddress, deepenGeocode, geocodeAddress, geocodeMany, needsDeepSearch, type GeocodeOutcome } from "@/lib/geocode";
 import { inIsrael } from "@/lib/geo";
 import { buildMatrix, routeGeometry } from "@/lib/matrix";
 import { evaluateOrder, optimize } from "@/lib/optimizer";
@@ -21,10 +22,21 @@ export async function locateStops(
     locatePlace(endLabel),
   ]);
   const hint = start.lat != null && start.lng != null ? { lat: start.lat, lng: start.lng } : undefined;
-  const located = await geocodeMany(
-    drafts.map((stop) => stop.address),
-    hint,
-  );
+  const addresses = drafts.map((stop) => stop.address);
+  const located: GeocodeOutcome[] = await geocodeMany(addresses, hint);
+
+  // Second pass: places the quick chain could not settle get the extended search, using the stops that
+  // did resolve (and their cities) as context. Bounded in time so one bad name cannot stall the whole sheet.
+  const deadline = Date.now() + 45_000;
+  const settled = located.filter((geo) => geo.status === "ok" && !geo.lowConfidence && geo.lat != null && geo.lng != null);
+  const context = {
+    others: settled.map((geo) => ({ lat: geo.lat as number, lng: geo.lng as number })),
+    cities: [...new Set([cityOf(startLabel), ...addresses.map((address) => cityOf(address))].filter(Boolean))].slice(0, 4),
+  };
+  for (let index = 0; index < located.length; index += 1) {
+    if (!addresses[index] || !needsDeepSearch(located[index]) || Date.now() > deadline - 4000) continue;
+    located[index] = await deepenGeocode(addresses[index], located[index], { hint, context, deadline });
+  }
   return {
     start,
     end,

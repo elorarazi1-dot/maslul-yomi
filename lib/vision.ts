@@ -274,3 +274,53 @@ export async function readImageWithVision(provider: VisionName, image: VisionIma
   const models = await geminiModelChain();
   return runWithFallback(models.map((model) => geminiAttempt(model, image, instruction)));
 }
+
+// ---------- Place name lookup (text only) ----------
+
+function geminiTextAttempt(model: string, prompt: string): Attempt {
+  return {
+    label: `${model}-text`,
+    async run(signal) {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": geminiKey() },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: "application/json", temperature: 0 },
+        }),
+        signal,
+      });
+      if (response.status === 404) throw new AttemptError("unknown");
+      await check(response, model);
+      const data = (await response.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+      const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("\n");
+      if (!text) throw new AttemptError("busy");
+      return text;
+    },
+  };
+}
+
+/**
+ * Ask the model for better search strings for a place a map search could not find (misspelling, nickname,
+ * site or company name). The model returns names only, never coordinates, and every string is geocoded again.
+ */
+export async function suggestPlaceQueries(place: string, cities: string[] = []): Promise<string[]> {
+  if (!process.env.GEMINI_API_KEY?.trim() && !process.env.GOOGLE_GENERATIVE_AI_API_KEY?.trim()) return [];
+  const prompt = `A user typed this place in Israel, possibly misspelled or an informal name for a base, factory, company site, industrial zone, moshav or street address: "${place}".
+Other stops on the same day are near: ${cities.length ? cities.join(", ") : "unknown"}.
+Return ONLY JSON: {"queries":["..."]} with up to 4 short search strings an OpenStreetMap geocoder could find: the corrected Hebrew name with its city, an alternative official Hebrew name, and the English name. Do not invent coordinates and do not add places that are unrelated to the text.`;
+  try {
+    const models = (await geminiModelChain()).slice(0, 2);
+    const raw = await runWithFallback(models.map((model) => geminiTextAttempt(model, prompt)), { budgetMs: 15_000, pauseMs: 500 });
+    const parsed = JSON.parse(raw.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "")) as { queries?: unknown };
+    const queries = Array.isArray(parsed.queries) ? parsed.queries : [];
+    return queries
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length >= 2 && item.length <= 80)
+      .slice(0, 4);
+  } catch (error) {
+    console.error("place suggestion failed", error instanceof Error ? error.message : error);
+    return [];
+  }
+}

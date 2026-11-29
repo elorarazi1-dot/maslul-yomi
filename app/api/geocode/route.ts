@@ -7,6 +7,7 @@ export async function POST(request: Request) {
   const body = (await readBody(request)) as {
     address?: unknown;
     refresh?: unknown;
+    deep?: unknown;
     hint?: { lat?: unknown; lng?: unknown };
   } | null;
   const address = typeof body?.address === "string" ? body.address.trim() : "";
@@ -16,7 +17,7 @@ export async function POST(request: Request) {
       ? { lat: body.hint.lat, lng: body.hint.lng }
       : undefined;
   try {
-    const result = await geocodeAddress(address, { refresh: body?.refresh === true, hint });
+    const result = await geocodeAddress(address, { refresh: body?.refresh === true, hint, deep: body?.deep === true, deadline: Date.now() + 30_000 });
     return Response.json(result);
   } catch (error) {
     console.error("geocode route failed", error instanceof Error ? error.message : error);

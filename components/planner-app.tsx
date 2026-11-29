@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { problemsView } from "@/lib/problems";
 import { useRouteEditor } from "@/components/use-route-editor";
 import {
   MISSING_VISION_MESSAGE,
@@ -36,6 +37,7 @@ export function PlannerApp() {
     if (error) errorRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [error]);
   const retryRef = useRef<(() => void) | null>(null);
+  const [manualOffer, setManualOffer] = useState(false);
   const [startLabel, setStartLabel] = useState("כפר סבא");
   const [endLabel, setEndLabel] = useState("כפר סבא");
   const [departure, setDeparture] = useState("06:00");
@@ -45,6 +47,8 @@ export function PlannerApp() {
   const [visionReady, setVisionReady] = useState<boolean | null>(null);
   const [liveOpen, setLiveOpen] = useState(false);
   const [review, setReview] = useState<ReviewPayload | null>(null);
+  const reviewRef = useRef<ReviewPayload | null>(null);
+  reviewRef.current = review;
   const [record, setRecord] = useState<RouteRecord | null>(null);
   const [recent, setRecent] = useState<RouteSummary[]>([]);
   const [recentError, setRecentError] = useState("");
@@ -177,8 +181,16 @@ export function PlannerApp() {
     void onFile(file);
   }
 
+  function typeManually() {
+    setError("");
+    setManualOffer(false);
+    clearPhoto();
+    setTimeout(() => document.getElementById("sheet")?.focus(), 50);
+  }
+
   async function build() {
     setError("");
+    setManualOffer(false);
     setPhase("working");
     setWorkLabel(image ? "קוראים את הדף ומאתרים כתובות…" : "קוראים את הרשימה ומאתרים כתובות…");
     const body = JSON.stringify(
@@ -199,14 +211,22 @@ export function PlannerApp() {
     if (!result.ok) {
       setPhase("input");
       setError(result.error);
+      setManualOffer(true);
       retryRef.current = () => void build();
+      return;
+    }
+    // Everything recognised: no reason to stop on a review page, go straight to the route.
+    if (problemsView(result.data).ready) {
+      setReview(result.data);
+      await compute(result.data);
       return;
     }
     setReview(result.data);
     setPhase("review");
   }
 
-  async function compute() {
+  async function compute(current?: ReviewPayload) {
+    const review = current ?? reviewRef.current;
     if (!review) return;
     if (review.start.lat == null || review.end.lat == null || review.stops.some((stop) => stop.lat == null || stop.lng == null)) {
       setError("יש כתובת בלי מיקום. תקנו אותה, בחרו מועמד, או סמנו נקודה על המפה.");
@@ -256,7 +276,11 @@ export function PlannerApp() {
       <Steps phase={phase} />
       {error && phase !== "working" ? (
         <div className="mb-4" ref={errorRef}>
-          <ErrorBanner message={error} onRetry={retryRef.current ?? undefined} />
+          <ErrorBanner
+            message={error}
+            onRetry={retryRef.current ?? undefined}
+            secondary={manualOffer ? { label: "הקלדת מקומות ידנית", onClick: typeManually } : undefined}
+          />
         </div>
       ) : null}
 

@@ -1,8 +1,12 @@
 import { addressQueries, classifyResults, lookupKnown, normalizeAddress } from "@/lib/address";
 import { GENERIC_WORDS, lookupGazetteer } from "@/lib/gazetteer";
 import { haversineKm, inIsrael, ISRAEL_BBOX } from "@/lib/geo";
+import { decideFromCandidates, rankCandidates, relevance, type RawHit, type RankContext } from "@/lib/candidates";
 import { spellFix } from "@/lib/place-list";
-import { phraseSkeleton, similarity, tokenize } from "@/lib/text-match";
+import { buildVariants, type Variant } from "@/lib/query-variants";
+import { configuredVision } from "@/lib/providers";
+import { suggestPlaceQueries } from "@/lib/vision";
+import { tokenize } from "@/lib/text-match";
 import type { GeoCandidate, LatLng } from "@/lib/types";
 
 interface StoredGeo {
@@ -10,7 +14,7 @@ interface StoredGeo {
   lat: number | null;
   lng: number | null;
   label: string;
-  candidates: { lat: number; lng: number; label: string }[];
+  candidates: GeoCandidate[];
   /** A best guess the user should confirm in the review screen. */
   lowConfidence?: boolean;
   note?: string;
@@ -56,10 +60,17 @@ function nominatimSlot<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-export async function geocodeAddress(
-  address: string,
-  options?: { hint?: LatLng; refresh?: boolean },
-): Promise<GeocodeOutcome> {
+export interface GeocodeOptions {
+  hint?: LatLng;
+  refresh?: boolean;
+  /** Run the extended search (variants, nearby context, model lookup) when the quick chain fails. */
+  deep?: boolean;
+  context?: RankContext;
+  /** Epoch ms after which the extended search stops starting new requests. */
+  deadline?: number;
+}
+
+export async function geocodeAddress(address: string, options?: GeocodeOptions): Promise<GeocodeOutcome> {
   const query = address.trim();
   if (!query) return empty("none");
   const key = normalizeAddress(query);
@@ -97,7 +108,7 @@ export async function geocodeAddress(
   for (const provider of providers) {
     try {
       const live = markRelevance(query, await provider.run());
-      if (live.status === "ok" && (!live.lowConfidence || provider.name !== "nominatim")) {
+      if (live.status === "ok" && (!live.lowConfidence || (provider.name !== "nominatim" && !options?.deep))) {
         setGeocodeCache(key, live);
         return live;
       }
@@ -106,12 +117,109 @@ export async function geocodeAddress(
       console.error(`geocode ${provider.name} failed`, error instanceof Error ? error.message : error);
     }
   }
+  if (options?.deep && needsDeepSearch(weak)) {
+    const merged = await deepenGeocode(query, weak ?? empty("none"), options);
+    if (merged.status !== "missing") setGeocodeCache(key, merged);
+    return merged;
+  }
   if (weak) {
     setGeocodeCache(key, weak);
     return weak;
   }
 
   return empty("none");
+}
+
+export function needsDeepSearch(outcome: { status: string; lowConfidence?: boolean; source?: string } | null): boolean {
+  if (!outcome) return true;
+  if (outcome.status !== "ok") return true;
+  return Boolean(outcome.lowConfidence) && outcome.source !== "gazetteer" && outcome.source !== "confirmed";
+}
+
+/** Run the extended search and keep whichever result is better: a clear winner, or a list for the user to choose from. */
+export async function deepenGeocode(query: string, quick: GeocodeOutcome, options: GeocodeOptions): Promise<GeocodeOutcome> {
+  if (process.env.GOOGLE_MAPS_API_KEY?.trim()) return quick;
+  try {
+    const deep = await deepSearch(query, options);
+    if (deep.status === "ok") return deep;
+    if (deep.status === "ambiguous" && quick.status !== "ok") return deep;
+    if (deep.status === "ambiguous" && quick.status === "ok") return { ...quick, candidates: mergeCandidates(quick.candidates, deep.candidates) };
+  } catch (error) {
+    console.error("deep search failed", error instanceof Error ? error.message : error);
+  }
+  return quick;
+}
+
+function mergeCandidates(a: GeoCandidate[], b: GeoCandidate[]): GeoCandidate[] {
+  const out = [...a];
+  for (const item of b) if (out.every((other) => haversineKm(other, item) > 1)) out.push(item);
+  return out.slice(0, 5);
+}
+
+/**
+ * Extended search for a place the quick chain could not settle: spelling/phonetic/similar-name variants,
+ * with and without city, a regional search around the other stops, and a model lookup. All hits are ranked
+ * together and the app only picks one when it is clearly the best; otherwise the user chooses.
+ */
+async function deepSearch(query: string, options: GeocodeOptions): Promise<GeocodeOutcome> {
+  const context = options.context;
+  const timeLeft = () => (options.deadline ? options.deadline - Date.now() : 30_000);
+  const hits: RawHit[] = [];
+  const tried = new Set<string>();
+  const bias = nearestCenter(context?.others) ?? options.hint;
+
+  const search = async (variant: Variant, usePhoton: boolean, regional = false) => {
+    if (tried.has(`${variant.query}|${usePhoton}|${regional}`) || timeLeft() < 4000) return;
+    tried.add(`${variant.query}|${usePhoton}|${regional}`);
+    try {
+      const found = usePhoton
+        ? await photonHits(variant.query, bias)
+        : await nominatimSlot(() => nominatimSearch(variant.query, bias, regional ? { bounded: true, delta: 0.45 } : undefined));
+      for (const hit of found) hits.push({ ...hit, reason: variant.reason, via: variant.query });
+    } catch (error) {
+      console.error("deep search request failed", error instanceof Error ? error.message : error);
+    }
+  };
+  const decide = () => decideFromCandidates(rankCandidates(query, hits, context));
+  const settled = () => {
+    const decision = decide();
+    return decision.status === "ok" && !decision.lowConfidence ? decision : null;
+  };
+
+  const variants = buildVariants(query, { cities: context?.cities });
+  for (const variant of variants.slice(0, 5)) {
+    await search(variant, false);
+    if (settled()) break;
+  }
+  if (!settled() && bias) await search({ query: variants[0]?.query ?? query, reason: "normalized" }, false, true);
+  if (!settled()) {
+    for (const variant of [{ query, reason: "normalized" as const }, ...variants.slice(0, 3)]) {
+      await search(variant, true);
+      if (settled()) break;
+    }
+  }
+  if (!settled() && configuredVision() === "gemini" && timeLeft() > 8000) {
+    for (const suggestion of await suggestPlaceQueries(query, context?.cities ?? [])) {
+      const variant: Variant = { query: suggestion, reason: "llm" };
+      await search(variant, false);
+      if (!settled()) await search(variant, true);
+      if (settled()) break;
+    }
+  }
+  for (const variant of variants.slice(5, 8)) {
+    if (settled()) break;
+    await search(variant, false);
+  }
+
+  const decision = decide();
+  return { ...decision, source: "nominatim" };
+}
+
+function nearestCenter(points?: LatLng[]): LatLng | undefined {
+  if (!points?.length) return undefined;
+  const lat = points.reduce((sum, point) => sum + point.lat, 0) / points.length;
+  const lng = points.reduce((sum, point) => sum + point.lng, 0) / points.length;
+  return { lat, lng };
 }
 
 /** For place names (no street number), a result whose name does not resemble the query is only a guess. */
@@ -124,19 +232,6 @@ function markRelevance(query: string, outcome: GeocodeOutcome): GeocodeOutcome {
     lowConfidence: true,
     note: "השם שנמצא לא דומה מאוד למה שנכתב. בדקו שזה המקום הנכון.",
   };
-}
-
-function relevance(query: string, label: string): number {
-  const words = tokenize(query).filter((word) => !GENERIC_WORDS.has(word));
-  if (words.length === 0) return 0;
-  const name = label.split(",")[0] ?? label;
-  const direct = Math.max(similarity(words.join(" "), name), similarity(words.join(" "), label));
-  const labelKey = phraseSkeleton(label);
-  const present = words.filter((word) => {
-    const part = phraseSkeleton([word]);
-    return part.length >= 2 && labelKey.includes(part);
-  }).length;
-  return Math.max(direct, present / words.length);
 }
 
 function outcomeFromGazetteer(
@@ -234,13 +329,6 @@ function photonSlot<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-interface RawHit {
-  lat: number;
-  lng: number;
-  label: string;
-  importance?: number;
-}
-
 /** Keep only results that resemble the query, best first, one per neighbourhood. */
 function rankHits(query: string, hits: RawHit[]): RawHit[] {
   const scored = hits
@@ -255,36 +343,44 @@ function rankHits(query: string, hits: RawHit[]): RawHit[] {
   return kept;
 }
 
+async function photonHits(query: string, bias?: LatLng): Promise<RawHit[]> {
+  const url = new URL("https://photon.komoot.io/api/");
+  url.searchParams.set("q", query);
+  url.searchParams.set("limit", "6");
+  url.searchParams.set("bbox", `${ISRAEL_BBOX.minLng},${ISRAEL_BBOX.minLat},${ISRAEL_BBOX.maxLng},${ISRAEL_BBOX.maxLat}`);
+  if (bias) {
+    url.searchParams.set("lat", String(bias.lat));
+    url.searchParams.set("lon", String(bias.lng));
+  }
+  const response = await photonSlot(() =>
+    fetch(url, {
+      headers: { "User-Agent": "MaslulYomi/1.0 (Hebrew daily route planner)" },
+      signal: AbortSignal.timeout(8_000),
+    }),
+  );
+  if (!response.ok) throw new Error(`Photon ${response.status}`);
+  const data = (await response.json()) as {
+    features?: {
+      geometry?: { coordinates?: [number, number] };
+      properties?: { name?: string; street?: string; housenumber?: string; city?: string; district?: string };
+    }[];
+  };
+  const hits: RawHit[] = [];
+  for (const feature of data.features ?? []) {
+    const coords = feature.geometry?.coordinates;
+    const props = feature.properties ?? {};
+    if (!coords) continue;
+    const first = props.name || [props.street, props.housenumber].filter(Boolean).join(" ");
+    const label = [first, props.city || props.district].filter(Boolean).join(", ");
+    if (label) hits.push({ lat: coords[1], lng: coords[0], label });
+  }
+  return hits;
+}
+
 async function geocodePhoton(address: string): Promise<GeocodeOutcome> {
   let last = empty("photon");
   for (const query of placeQueries(address).slice(-2)) {
-    const url = new URL("https://photon.komoot.io/api/");
-    url.searchParams.set("q", query);
-    url.searchParams.set("limit", "6");
-    url.searchParams.set("bbox", `${ISRAEL_BBOX.minLng},${ISRAEL_BBOX.minLat},${ISRAEL_BBOX.maxLng},${ISRAEL_BBOX.maxLat}`);
-    const response = await photonSlot(() =>
-      fetch(url, {
-        headers: { "User-Agent": "MaslulYomi/1.0 (Hebrew daily route planner)" },
-        signal: AbortSignal.timeout(8_000),
-      }),
-    );
-    if (!response.ok) throw new Error(`Photon ${response.status}`);
-    const data = (await response.json()) as {
-      features?: {
-        geometry?: { coordinates?: [number, number] };
-        properties?: { name?: string; street?: string; housenumber?: string; city?: string; district?: string };
-      }[];
-    };
-    const hits: RawHit[] = [];
-    for (const feature of data.features ?? []) {
-      const coords = feature.geometry?.coordinates;
-      const props = feature.properties ?? {};
-      if (!coords) continue;
-      const first = props.name || [props.street, props.housenumber].filter(Boolean).join(" ");
-      const label = [first, props.city || props.district].filter(Boolean).join(", ");
-      if (label) hits.push({ lat: coords[1], lng: coords[0], label });
-    }
-    const classified = classifyResults(rankHits(query, hits), inIsrael, haversineKm);
+    const classified = classifyResults(rankHits(query, await photonHits(query)), inIsrael, haversineKm);
     const outcome: GeocodeOutcome = { ...classified, source: "photon" };
     if (classified.status !== "missing") return flagGuess(outcome);
     last = outcome;
@@ -298,7 +394,7 @@ function flagGuess(outcome: GeocodeOutcome): GeocodeOutcome {
   return { ...outcome, lowConfidence: true, note: "נמצא בחיפוש לפי שם. בדקו שזה המקום הנכון." };
 }
 
-async function nominatimSearch(query: string, hint?: LatLng) {
+async function nominatimSearch(query: string, hint?: LatLng, options?: { bounded?: boolean; delta?: number }) {
   const url = new URL("https://nominatim.openstreetmap.org/search");
   url.searchParams.set("q", query);
   url.searchParams.set("format", "jsonv2");
@@ -307,12 +403,12 @@ async function nominatimSearch(query: string, hint?: LatLng) {
   url.searchParams.set("limit", "5");
   url.searchParams.set("accept-language", "he");
   if (hint) {
-    const delta = 0.35;
+    const delta = options?.delta ?? 0.35;
     url.searchParams.set(
       "viewbox",
       `${hint.lng - delta},${hint.lat + delta},${hint.lng + delta},${hint.lat - delta}`,
     );
-    url.searchParams.set("bounded", "0");
+    url.searchParams.set("bounded", options?.bounded ? "1" : "0");
   }
   const response = await fetch(url, {
     headers: {

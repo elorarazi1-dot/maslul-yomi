@@ -25,6 +25,10 @@ export type GeoStatus = "ok" | "ambiguous" | "missing";
 
 export interface GeoCandidate extends LatLng {
   label: string;
+  /** 0..1 match score, when the candidate came from the extended search. */
+  confidence?: number;
+  /** City or area taken from the label, shown next to the name. */
+  area?: string;
 }
 
 export interface StopLocation extends StopDraft {
