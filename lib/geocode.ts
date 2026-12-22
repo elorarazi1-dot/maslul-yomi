@@ -9,6 +9,7 @@ import { buildVariants, type Variant } from "@/lib/query-variants";
 import { configuredVision } from "@/lib/providers";
 import { suggestPlaceQueries } from "@/lib/vision";
 import { tokenize } from "@/lib/text-match";
+import { describeError, noteUpstreamFailure, noteUpstreamSuccess, upstreamAvailable } from "@/lib/upstream";
 import type { GeoCandidate, LatLng } from "@/lib/types";
 
 interface StoredGeo {
@@ -51,10 +52,14 @@ let nominatimChain: Promise<unknown> = Promise.resolve();
 
 function nominatimSlot<T>(task: () => Promise<T>): Promise<T> {
   const run = nominatimChain.then(async () => {
+    let called = false;
     try {
+      // A provider that went down while this call waited in line is skipped without waiting.
+      if (!upstreamAvailable("nominatim")) throw new Error("Nominatim skipped (cooling down)");
+      called = true;
       return await task();
     } finally {
-      await delay(1100);
+      if (called) await delay(1100);
     }
   });
   nominatimChain = run.then(
@@ -74,6 +79,18 @@ export interface GeocodeOptions {
   llmQueries?: { query: string; confidence: number; grounded?: boolean }[];
   /** Epoch ms after which the extended search stops starting new requests. */
   deadline?: number;
+  /** Epoch ms after which no new upstream request is started at all (quick pass included). */
+  hardDeadline?: number;
+}
+
+function pastHardDeadline(options?: GeocodeOptions): boolean {
+  return options?.hardDeadline != null && Date.now() >= options.hardDeadline;
+}
+
+/** Timeout for one upstream call, shortened when the overall deadline is close. */
+function callTimeout(maxMs: number, deadline?: number): number {
+  if (deadline == null) return maxMs;
+  return Math.max(500, Math.min(maxMs, deadline - Date.now()));
 }
 
 export async function geocodeAddress(address: string, options?: GeocodeOptions): Promise<GeocodeOutcome> {
@@ -107,11 +124,17 @@ export async function geocodeAddress(address: string, options?: GeocodeOptions):
   const providers: { name: string; run: () => Promise<GeocodeOutcome> }[] = process.env.GOOGLE_MAPS_API_KEY?.trim()
     ? [{ name: "google", run: () => geocodeGoogle(query) }]
     : [
-        { name: "nominatim", run: () => geocodeNominatim(query, options?.hint) },
-        { name: "photon", run: () => geocodePhoton(query) },
+        { name: "nominatim", run: () => geocodeNominatim(query, options?.hint, options?.hardDeadline) },
+        { name: "photon", run: () => geocodePhoton(query, options?.hardDeadline) },
       ];
   let weak: GeocodeOutcome | null = null;
+  let skippedForTime = false;
   for (const provider of providers) {
+    if ((provider.name === "nominatim" || provider.name === "photon") && !upstreamAvailable(provider.name)) continue;
+    if (pastHardDeadline(options)) {
+      skippedForTime = true;
+      break;
+    }
     try {
       const live = markRelevance(query, await provider.run());
       if (live.status === "ok" && (!live.lowConfidence || (provider.name !== "nominatim" && !options?.deep))) {
@@ -132,9 +155,12 @@ export async function geocodeAddress(address: string, options?: GeocodeOptions):
     setGeocodeCache(key, weak);
     return weak;
   }
-
+  // Not searched (out of time) or every provider failed: do not cache, so a later try can search again.
+  if (skippedForTime) return { ...empty("none"), note: OUT_OF_TIME_NOTE };
   return empty("none");
 }
+
+export const OUT_OF_TIME_NOTE = "לא הספקנו לחפש את המקום עד הסוף. בדקו או בחרו מיקום.";
 
 export function needsDeepSearch(outcome: { status: string; lowConfidence?: boolean; source?: string } | null): boolean {
   if (!outcome) return true;
@@ -172,7 +198,9 @@ function mergeCandidates(a: GeoCandidate[], b: GeoCandidate[]): GeoCandidate[] {
  */
 async function deepSearch(query: string, options: GeocodeOptions): Promise<GeocodeOutcome> {
   const context = options.context;
-  const timeLeft = () => (options.deadline ? options.deadline - Date.now() : 30_000);
+  const limit = Math.min(options.deadline ?? Infinity, options.hardDeadline ?? Infinity);
+  const timeLeft = () => (Number.isFinite(limit) ? limit - Date.now() : 30_000);
+  const callDeadline = Number.isFinite(limit) ? limit : undefined;
   const hits: RawHit[] = [];
   const tried = new Set<string>();
   const bias = nearestCenter(context?.others) ?? options.hint;
@@ -181,12 +209,13 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
     if (tried.has(`${variant.query}|${usePhoton}|${regional}`) || timeLeft() < 4000) return;
     tried.add(`${variant.query}|${usePhoton}|${regional}`);
     try {
+      if (usePhoton ? !upstreamAvailable("photon") : !upstreamAvailable("nominatim")) return;
       const found = usePhoton
-        ? await photonHits(variant.query, bias)
-        : await nominatimSlot(() => nominatimSearch(variant.query, bias, regional ? { bounded: true, delta: 0.45 } : undefined));
+        ? await photonHits(variant.query, bias, callDeadline)
+        : await nominatimSlot(() => nominatimSearch(variant.query, bias, regional ? { bounded: true, delta: 0.45 } : undefined, callDeadline));
       for (const hit of found) hits.push({ ...hit, reason: variant.reason, via: variant.query });
     } catch (error) {
-      console.error("deep search request failed", error instanceof Error ? error.message : error);
+      console.error(`deep search request failed (${usePhoton ? "photon" : "nominatim"})`, error instanceof Error ? error.message : error);
     }
   };
   const decide = () => decideFromCandidates(rankCandidates(query, corroborate(query, hits), context));
@@ -250,7 +279,8 @@ async function deepSearch(query: string, options: GeocodeOptions): Promise<Geoco
   const city = namedSettlement(query);
   if (decision.status !== "ok" && city && timeLeft() > 2500) {
     try {
-      const [center] = await nominatimSlot(() => nominatimSearch(city, undefined));
+      if (!upstreamAvailable("nominatim")) throw new Error("skip");
+      const [center] = await nominatimSlot(() => nominatimSearch(city, undefined, undefined, callDeadline));
       if (center && inIsrael(center) && decision.candidates.every((item) => haversineKm(item, center) > 3 && !item.label.includes("מרכז העיר"))) {
         decision = {
           ...decision,
@@ -321,7 +351,7 @@ function outcomeFromGazetteer(
   };
 }
 
-export async function geocodeMany(addresses: string[], hint?: LatLng): Promise<GeocodeOutcome[]> {
+export async function geocodeMany(addresses: string[], hint?: LatLng, hardDeadline?: number): Promise<GeocodeOutcome[]> {
   if (process.env.GOOGLE_MAPS_API_KEY?.trim()) {
     const results = new Array<GeocodeOutcome>(addresses.length);
     const queue = addresses.map((address, index) => ({ address, index }));
@@ -329,14 +359,14 @@ export async function geocodeMany(addresses: string[], hint?: LatLng): Promise<G
       while (queue.length) {
         const item = queue.shift();
         if (!item) return;
-        results[item.index] = await geocodeAddress(item.address, { hint });
+        results[item.index] = await geocodeAddress(item.address, { hint, hardDeadline });
       }
     });
     await Promise.all(workers);
     return results;
   }
   const results: GeocodeOutcome[] = [];
-  for (const address of addresses) results.push(await geocodeAddress(address, { hint }));
+  for (const address of addresses) results.push(await geocodeAddress(address, { hint, hardDeadline }));
   return results;
 }
 
@@ -357,10 +387,12 @@ export async function confirmAddress(
   setGeocodeCache(key, stored);
 }
 
-async function geocodeNominatim(address: string, hint?: LatLng): Promise<GeocodeOutcome> {
+async function geocodeNominatim(address: string, hint?: LatLng, deadline?: number): Promise<GeocodeOutcome> {
   let last = empty("nominatim");
   for (const query of placeQueries(address)) {
-    const results = await nominatimSlot(() => nominatimSearch(query, hint));
+    if (!upstreamAvailable("nominatim")) break;
+    if (deadline != null && Date.now() >= deadline) break;
+    const results = await nominatimSlot(() => nominatimSearch(query, hint, undefined, deadline));
     const classified = classifyResults(results, inIsrael, haversineKm);
     const outcome: GeocodeOutcome = { ...classified, source: "nominatim" };
     if (classified.status !== "missing") return outcome;
@@ -385,10 +417,13 @@ let photonChain: Promise<unknown> = Promise.resolve();
 
 function photonSlot<T>(task: () => Promise<T>): Promise<T> {
   const run = photonChain.then(async () => {
+    let called = false;
     try {
+      if (!upstreamAvailable("photon")) throw new Error("Photon skipped (cooling down)");
+      called = true;
       return await task();
     } finally {
-      await delay(700);
+      if (called) await delay(700);
     }
   });
   photonChain = run.then(
@@ -412,7 +447,8 @@ function rankHits(query: string, hits: RawHit[]): RawHit[] {
   return kept;
 }
 
-async function photonHits(query: string, bias?: LatLng): Promise<RawHit[]> {
+async function photonHits(query: string, bias?: LatLng, deadline?: number): Promise<RawHit[]> {
+  if (!upstreamAvailable("photon")) throw new Error("Photon skipped (cooling down)");
   const url = new URL("https://photon.komoot.io/api/");
   url.searchParams.set("q", query);
   url.searchParams.set("limit", "6");
@@ -421,13 +457,23 @@ async function photonHits(query: string, bias?: LatLng): Promise<RawHit[]> {
     url.searchParams.set("lat", String(bias.lat));
     url.searchParams.set("lon", String(bias.lng));
   }
-  const response = await photonSlot(() =>
-    fetch(url, {
-      headers: { "User-Agent": "MaslulYomi/1.0 (Hebrew daily route planner)" },
-      signal: AbortSignal.timeout(8_000),
-    }),
-  );
-  if (!response.ok) throw new Error(`Photon ${response.status}`);
+  let response: Response;
+  try {
+    response = await photonSlot(() =>
+      fetch(url, {
+        headers: { "User-Agent": "MaslulYomi/1.0 (Hebrew daily route planner)" },
+        signal: AbortSignal.timeout(callTimeout(4_000, deadline)),
+      }),
+    );
+  } catch (error) {
+    if (!(error instanceof Error && error.message.includes("cooling down"))) noteUpstreamFailure("photon");
+    throw new Error(`Photon fetch failed: ${describeError(error)}`);
+  }
+  if (!response.ok) {
+    if (response.status === 429 || response.status >= 500) noteUpstreamFailure("photon", { immediate: response.status === 429 });
+    throw new Error(`Photon ${response.status}`);
+  }
+  noteUpstreamSuccess("photon");
   const data = (await response.json()) as {
     features?: {
       geometry?: { coordinates?: [number, number] };
@@ -446,10 +492,11 @@ async function photonHits(query: string, bias?: LatLng): Promise<RawHit[]> {
   return hits;
 }
 
-async function geocodePhoton(address: string): Promise<GeocodeOutcome> {
+async function geocodePhoton(address: string, deadline?: number): Promise<GeocodeOutcome> {
   let last = empty("photon");
   for (const query of placeQueries(address).slice(-2)) {
-    const classified = classifyResults(rankHits(query, await photonHits(query)), inIsrael, haversineKm);
+    if (!upstreamAvailable("photon")) break;
+    const classified = classifyResults(rankHits(query, await photonHits(query, undefined, deadline)), inIsrael, haversineKm);
     const outcome: GeocodeOutcome = { ...classified, source: "photon" };
     if (classified.status !== "missing") return flagGuess(outcome, address);
     last = outcome;
@@ -465,7 +512,8 @@ function flagGuess(outcome: GeocodeOutcome, query?: string): GeocodeOutcome {
   return { ...outcome, lowConfidence: true, note: "נמצא בחיפוש לפי שם. בדקו שזה המקום הנכון." };
 }
 
-async function nominatimSearch(query: string, hint?: LatLng, options?: { bounded?: boolean; delta?: number }) {
+async function nominatimSearch(query: string, hint?: LatLng, options?: { bounded?: boolean; delta?: number }, deadline?: number) {
+  if (!upstreamAvailable("nominatim")) throw new Error("Nominatim skipped (cooling down)");
   const url = new URL("https://nominatim.openstreetmap.org/search");
   url.searchParams.set("q", query);
   url.searchParams.set("format", "jsonv2");
@@ -486,9 +534,16 @@ async function nominatimSearch(query: string, hint?: LatLng, options?: { bounded
       "User-Agent": "MaslulYomi/1.0 (Hebrew daily route planner)",
       "Accept-Language": "he",
     },
-    signal: AbortSignal.timeout(12_000),
+    signal: AbortSignal.timeout(callTimeout(6_000, deadline)),
+  }).catch((error: unknown) => {
+    if (!(error instanceof Error && error.message.includes("cooling down"))) noteUpstreamFailure("nominatim");
+    throw new Error(`Nominatim fetch failed: ${describeError(error)}`);
   });
-  if (!response.ok) throw new Error(`Nominatim ${response.status}`);
+  if (!response.ok) {
+    if (response.status === 429 || response.status >= 500) noteUpstreamFailure("nominatim", { immediate: response.status === 429 });
+    throw new Error(`Nominatim ${response.status}`);
+  }
+  noteUpstreamSuccess("nominatim");
   const data = (await response.json()) as {
     lat: string;
     lon: string;

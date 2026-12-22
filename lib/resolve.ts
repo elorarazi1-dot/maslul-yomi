@@ -1,5 +1,5 @@
 import { cityOf } from "@/lib/cities";
-import { deepenGeocode, geocodeAddress, geocodeMany, needsDeepSearch, type GeocodeOutcome } from "@/lib/geocode";
+import { deepenGeocode, geocodeAddress, geocodeMany, needsDeepSearch, OUT_OF_TIME_NOTE, type GeocodeOutcome } from "@/lib/geocode";
 import { dominantCity, understandLocally, type SheetMeta } from "@/lib/understand";
 import { geminiConfigured, lookupCompanyAddresses } from "@/lib/vision";
 import type { LatLng, StopDraft, StopUnderstanding } from "@/lib/types";
@@ -90,19 +90,33 @@ export interface ResolveOptions {
   startLabel: string;
   /** Overall time budget for the extended search, in ms. */
   budgetMs?: number;
+  /** Epoch ms by which resolution must be finished (overall request budget). */
+  deadline?: number;
+}
+
+/** Never spend less than this on the quick pass, even when reading the sheet used most of the budget. */
+const MIN_QUICK_MS = 6_000;
+
+function markUnchecked(outcome: GeocodeOutcome): GeocodeOutcome {
+  if (outcome.status === "ok" && !outcome.lowConfidence) return outcome;
+  if (outcome.note) return outcome;
+  return { ...outcome, note: OUT_OF_TIME_NOTE };
 }
 
 /** Resolve every stop of a sheet. Quick pass for all, then targeted extended search and lookups only where needed. */
 export async function resolveStops(drafts: StopDraft[], options: ResolveOptions): Promise<StopResolution[]> {
   const fill = dominantCity(drafts, options.meta?.cities);
   const plans = drafts.map((draft) => planStop(draft, fill));
+  const deadline = Math.min(Date.now() + (options.budgetMs ?? 50_000), options.deadline ?? Infinity);
+  // The quick pass may run a little past the extended-search deadline, but never past the request deadline.
+  const quickDeadline = options.deadline != null ? Math.max(options.deadline, Date.now() + MIN_QUICK_MS) : undefined;
   const outcomes: GeocodeOutcome[] = await geocodeMany(
     plans.map((plan) => plan.primary),
     options.hint,
+    quickDeadline,
   );
   const hows: { lookup?: "grounded" | "model"; via?: "name" }[] = drafts.map(() => ({}));
 
-  const deadline = Date.now() + (options.budgetMs ?? 50_000);
   const settled = outcomes.filter((geo) => geo.status === "ok" && !geo.lowConfidence && geo.lat != null && geo.lng != null);
   const context = {
     others: settled.map((geo) => ({ lat: geo.lat as number, lng: geo.lng as number })),
@@ -126,7 +140,7 @@ export async function resolveStops(drafts: StopDraft[], options: ResolveOptions)
     // The same line read another way: a mixed line whose address failed may still be found by its name.
     if (needsDeepSearch(outcomes[index]) && plan.alternates.length) {
       for (const alternate of plan.alternates) {
-        const alt = await geocodeAddress(alternate, { hint: options.hint });
+        const alt = await geocodeAddress(alternate, { hint: options.hint, hardDeadline: deadline });
         if (alt.status === "ok" && !alt.lowConfidence) {
           outcomes[index] = alt;
           hows[index] = { via: "name" };
@@ -156,7 +170,13 @@ export async function resolveStops(drafts: StopDraft[], options: ResolveOptions)
       context,
       deadline: Math.min(deadline, Date.now() + (llmQueries ? 22_000 : 15_000)),
       llmQueries,
+      hardDeadline: deadline,
     });
+  }
+
+  // Only say "ran out of time" when the budget really ended before the extended search was done.
+  if (Date.now() > deadline - 4000) {
+    for (let index = 0; index < outcomes.length; index += 1) outcomes[index] = markUnchecked(outcomes[index]);
   }
 
   return outcomes.map((outcome, index) => ({ outcome, understood: explainResolution(plans[index], outcome, hows[index]) }));

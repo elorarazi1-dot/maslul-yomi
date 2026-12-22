@@ -1,4 +1,5 @@
 import { geminiKey, type VisionName } from "@/lib/providers";
+import { noteUpstreamFailure, noteUpstreamSuccess, upstreamAvailable } from "@/lib/upstream";
 
 /**
  * Photo reading with automatic retries and model fallback.
@@ -60,8 +61,8 @@ const SEVERITY: Record<VisionErrorKind, number> = {
   empty: 0,
 };
 
-// A timeout moves on to the next model right away; only an overloaded answer is worth one more try on the same model.
-const RETRYABLE = new Set<VisionErrorKind>(["busy"]);
+// A timeout or an overloaded model (503) moves on to the next model right away instead of waiting on the same one.
+const RETRYABLE = new Set<VisionErrorKind>();
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface VisionImage {
@@ -75,8 +76,12 @@ interface Attempt {
 }
 
 /** Try each attempt in order. Busy/timeouts are retried once with a pause before moving to the next one. */
-export async function runWithFallback(attempts: Attempt[], options?: { budgetMs?: number; pauseMs?: number }): Promise<string> {
+export async function runWithFallback(
+  attempts: Attempt[],
+  options?: { budgetMs?: number; pauseMs?: number; attemptTimeoutMs?: number },
+): Promise<string> {
   const deadline = Date.now() + (options?.budgetMs ?? 75_000);
+  const attemptTimeout = options?.attemptTimeoutMs ?? 20_000;
   const pause = options?.pauseMs ?? 1500;
   let worst: VisionErrorKind = "unknown";
   let seen = false;
@@ -85,7 +90,7 @@ export async function runWithFallback(attempts: Attempt[], options?: { budgetMs?
       const left = deadline - Date.now();
       if (left < 3000) break;
       try {
-        return await attempt.run(AbortSignal.timeout(Math.min(20_000, left)));
+        return await attempt.run(AbortSignal.timeout(Math.min(attemptTimeout, left)));
       } catch (error) {
         const kind = errorKind(error);
         console.error(`vision attempt ${attempt.label} try ${tries + 1} failed: ${kind}`);
@@ -153,7 +158,7 @@ export async function listGeminiModels(): Promise<string[]> {
   if (modelCache && Date.now() - modelCache.at < 3_600_000) return modelCache.names;
   const response = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {
     headers: { "x-goog-api-key": geminiKey() },
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(4_000),
   });
   if (!response.ok) throw new Error(`models ${response.status}`);
   const data = (await response.json()) as { models?: { name: string; supportedGenerationMethods?: string[] }[] };
@@ -272,7 +277,7 @@ export async function readImageWithVision(provider: VisionName, image: VisionIma
   if (provider === "anthropic") return runWithFallback([anthropicAttempt(image, instruction)]);
   if (provider === "openai") return runWithFallback([openaiAttempt(image, instruction)]);
   const models = await geminiModelChain();
-  return runWithFallback(models.map((model) => geminiAttempt(model, image, instruction)));
+  return runWithFallback(models.map((model) => geminiAttempt(model, image, instruction)), { budgetMs: 40_000, attemptTimeoutMs: 15_000 });
 }
 
 // ---------- Place name lookup (text only) ----------
@@ -332,13 +337,13 @@ function geminiTextAttempt(model: string, prompt: string, options?: { grounding?
 /** One text-only Gemini call (optionally grounded in Google Search) with model fallback. Throws VisionError. */
 export async function geminiText(
   prompt: string,
-  options?: { grounding?: boolean; models?: number; budgetMs?: number },
+  options?: { grounding?: boolean; models?: number; budgetMs?: number; attemptTimeoutMs?: number },
 ): Promise<TextCallResult> {
   const models = (await geminiModelChain()).slice(0, options?.models ?? 2);
   const sink: TextCallResult = { text: "", grounded: false };
   const text = await runWithFallback(
     models.map((model) => geminiTextAttempt(model, prompt, { grounding: options?.grounding, sink })),
-    { budgetMs: options?.budgetMs ?? 20_000, pauseMs: 500 },
+    { budgetMs: options?.budgetMs ?? 20_000, pauseMs: 500, attemptTimeoutMs: options?.attemptTimeoutMs },
   );
   return { text, grounded: sink.grounded };
 }
@@ -348,8 +353,8 @@ export function geminiConfigured(): boolean {
 }
 
 /** Whole-sheet understanding of pasted text: the same structured answer a photo gives. */
-export async function understandSheetText(instruction: string, text: string): Promise<string> {
-  const { text: answer } = await geminiText(`${instruction}\n\nSHEET TEXT:\n${text}`, { models: 3, budgetMs: 45_000 });
+export async function understandSheetText(instruction: string, text: string, budgetMs = 30_000): Promise<string> {
+  const { text: answer } = await geminiText(`${instruction}\n\nSHEET TEXT:\n${text}`, { models: 3, budgetMs, attemptTimeoutMs: 15_000 });
   return answer;
 }
 
@@ -386,17 +391,21 @@ Return ONLY JSON: {"candidates":[{"street":"","house_number":"","zone":"","city"
   };
   if (groundingAvailable()) {
     try {
-      const result = await geminiText(prompt, { grounding: true, models: 1, budgetMs: 25_000 });
+      const result = await geminiText(prompt, { grounding: true, models: 1, budgetMs: 6_000, attemptTimeoutMs: 6_000 });
       return { queries: parse(result.text), grounded: result.grounded };
     } catch (error) {
       console.error("grounded lookup failed", error instanceof Error ? error.message : error);
     }
   }
+  // When Gemini just failed for every model (503 busy, timeouts), do not pay that wait again for the next stop.
+  if (!upstreamAvailable("gemini-text")) return { queries: [], grounded: false };
   try {
-    const result = await geminiText(prompt, { models: 2, budgetMs: 15_000 });
+    const result = await geminiText(prompt, { models: 2, budgetMs: 8_000, attemptTimeoutMs: 6_000 });
+    noteUpstreamSuccess("gemini-text");
     return { queries: parse(result.text), grounded: false };
   } catch (error) {
     console.error("company lookup failed", error instanceof Error ? error.message : error);
+    if (error instanceof VisionError && (error.kind === "busy" || error.kind === "timeout" || error.kind === "quota")) noteUpstreamFailure("gemini-text");
     return { queries: [], grounded: false };
   }
 }
@@ -422,8 +431,11 @@ export async function suggestPlaceQueries(place: string, cities: string[] = []):
 Other stops on the same day are near: ${cities.length ? cities.join(", ") : "unknown"}.
 Return ONLY JSON: {"queries":["..."]} with up to 4 short search strings an OpenStreetMap geocoder could find: the corrected Hebrew name with its city, an alternative official Hebrew name, and the English name. Do not invent coordinates and do not add places that are unrelated to the text.`;
   try {
+    if (!upstreamAvailable("gemini-text")) return [];
     const models = (await geminiModelChain()).slice(0, 2);
-    const raw = await runWithFallback(models.map((model) => geminiTextAttempt(model, prompt)), { budgetMs: 15_000, pauseMs: 500 });
+
+    const raw = await runWithFallback(models.map((model) => geminiTextAttempt(model, prompt)), { budgetMs: 8_000, pauseMs: 500, attemptTimeoutMs: 6_000 });
+    noteUpstreamSuccess("gemini-text");
     const parsed = JSON.parse(raw.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "")) as { queries?: unknown };
     const queries = Array.isArray(parsed.queries) ? parsed.queries : [];
     return queries
@@ -433,6 +445,7 @@ Return ONLY JSON: {"queries":["..."]} with up to 4 short search strings an OpenS
       .slice(0, 4);
   } catch (error) {
     console.error("place suggestion failed", error instanceof Error ? error.message : error);
+    if (error instanceof VisionError && (error.kind === "busy" || error.kind === "timeout" || error.kind === "quota")) noteUpstreamFailure("gemini-text");
     return [];
   }
 }

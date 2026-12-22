@@ -18,13 +18,14 @@ export async function locateStops(
   startLabel: string,
   endLabel: string,
   meta?: SheetMeta,
+  options?: { deadline?: number },
 ): Promise<Pick<ReviewPayload, "stops" | "start" | "end">> {
   const [start, end] = await Promise.all([
-    locatePlace(startLabel),
-    locatePlace(endLabel),
+    locatePlace(startLabel, false, options?.deadline),
+    locatePlace(endLabel, false, options?.deadline),
   ]);
   const hint = start.lat != null && start.lng != null ? { lat: start.lat, lng: start.lng } : undefined;
-  const resolved = await resolveStops(drafts, { hint, meta, startLabel });
+  const resolved = await resolveStops(drafts, { hint, meta, startLabel, deadline: options?.deadline });
   return {
     start,
     end,
@@ -45,8 +46,8 @@ export async function locateStops(
   };
 }
 
-export async function locatePlace(label: string, refresh = false): Promise<PlaceFix> {
-  const geo = await geocodeAddress(label, { refresh });
+export async function locatePlace(label: string, refresh = false, hardDeadline?: number): Promise<PlaceFix> {
+  const geo = await geocodeAddress(label, { refresh, hardDeadline });
   return {
     label,
     lat: geo.lat,

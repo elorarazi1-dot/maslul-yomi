@@ -11,6 +11,10 @@ export async function extractStops(input: {
   text?: string;
   imageBase64?: string;
   mediaType?: string;
+  /** Skip the model and use the plain parser (when the request is already out of time). */
+  plainOnly?: boolean;
+  /** Epoch ms by which the whole request should be done; sheet reading leaves time for locating the stops. */
+  deadline?: number;
 }): Promise<{ stops: StopDraft[]; extractor: "heuristic" | "llm"; warnings: string[]; meta?: SheetMeta }> {
   const warnings: string[] = [];
   const text = input.text?.trim() ?? "";
@@ -46,9 +50,10 @@ export async function extractStops(input: {
   }
 
   // Pasted text: one structured call lets the model tell company names from street addresses.
-  if (configuredVision() === "gemini" && geminiConfigured()) {
+  if (!input.plainOnly && configuredVision() === "gemini" && geminiConfigured()) {
     try {
-      return fromModel(await understandSheetText(UNDERSTAND_PROMPT, text), warnings);
+      const budget = input.deadline ? Math.max(6_000, Math.min(30_000, input.deadline - Date.now() - 8_000)) : 30_000;
+      return fromModel(await understandSheetText(UNDERSTAND_PROMPT, text, budget), warnings);
     } catch (error) {
       console.error("sheet understanding failed, using the plain parser", error instanceof Error ? error.message : error);
     }
