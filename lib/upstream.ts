@@ -5,7 +5,7 @@
  * State lives in module memory only (one Render instance), and a success closes the breaker again.
  */
 
-export type UpstreamName = "photon" | "nominatim" | "gemini-text";
+export type UpstreamName = "photon" | "nominatim" | "gemini-text" | "google-places";
 
 interface BreakerState {
   failures: number;
@@ -16,6 +16,7 @@ const COOLDOWN_MS: Record<UpstreamName, number> = {
   photon: 60_000,
   nominatim: 30_000,
   "gemini-text": 60_000,
+  "google-places": 60_000,
 };
 
 /** Consecutive failures before the provider is skipped. */
@@ -23,6 +24,7 @@ const THRESHOLD: Record<UpstreamName, number> = {
   photon: 2,
   nominatim: 2,
   "gemini-text": 1,
+  "google-places": 2,
 };
 
 const states = new Map<UpstreamName, BreakerState>();

@@ -2,6 +2,7 @@ import { cityOf } from "@/lib/cities";
 import { deepenGeocode, geocodeAddress, geocodeMany, needsDeepSearch, OUT_OF_TIME_NOTE, type GeocodeOutcome } from "@/lib/geocode";
 import { dominantCity, understandLocally, type SheetMeta } from "@/lib/understand";
 import { geminiConfigured, lookupCompanyAddresses } from "@/lib/vision";
+import { googlePlacesAvailable } from "@/lib/google-places";
 import type { LatLng, StopDraft, StopUnderstanding } from "@/lib/types";
 
 /** At most this many model lookups per sheet: they are only for company names the map could not place. */
@@ -153,7 +154,8 @@ export async function resolveStops(drafts: StopDraft[], options: ResolveOptions)
     // A company or site the map does not know: ask where it is, once, and check the answer against the map.
     let llmQueries: { query: string; confidence: number; grounded?: boolean }[] | undefined;
     const name = plan.understanding.name;
-    if (kind !== "street_address" && name && geminiConfigured() && lookups < MAX_LOOKUPS && Date.now() < deadline - 12_000) {
+    // When Google Places is available it already searched the business name, so the slower model lookup is skipped.
+    if (kind !== "street_address" && name && geminiConfigured() && !googlePlacesAvailable() && lookups < MAX_LOOKUPS && Date.now() < deadline - 12_000) {
       lookups += 1;
       const found = await lookupCompanyAddresses({
         name,

@@ -10,6 +10,7 @@ import { configuredVision } from "@/lib/providers";
 import { suggestPlaceQueries } from "@/lib/vision";
 import { tokenize } from "@/lib/text-match";
 import { describeError, noteUpstreamFailure, noteUpstreamSuccess, upstreamAvailable } from "@/lib/upstream";
+import { googlePlacesAvailable, googlePlacesConfigured, lookupGooglePlaces, type GooglePlace } from "@/lib/google-places";
 import type { GeoCandidate, LatLng } from "@/lib/types";
 
 interface StoredGeo {
@@ -124,6 +125,7 @@ export async function geocodeAddress(address: string, options?: GeocodeOptions):
   const providers: { name: string; run: () => Promise<GeocodeOutcome> }[] = process.env.GOOGLE_MAPS_API_KEY?.trim()
     ? [{ name: "google", run: () => geocodeGoogle(query) }]
     : [
+        ...(googlePlacesConfigured() ? [{ name: "google-places", run: () => geocodeGooglePlaces(query, false, options?.hardDeadline) }] : []),
         { name: "nominatim", run: () => geocodeNominatim(query, options?.hint, options?.hardDeadline) },
         { name: "photon", run: () => geocodePhoton(query, options?.hardDeadline) },
       ];
@@ -131,6 +133,7 @@ export async function geocodeAddress(address: string, options?: GeocodeOptions):
   let skippedForTime = false;
   for (const provider of providers) {
     if ((provider.name === "nominatim" || provider.name === "photon") && !upstreamAvailable(provider.name)) continue;
+    if (provider.name === "google-places" && !googlePlacesAvailable()) continue;
     if (pastHardDeadline(options)) {
       skippedForTime = true;
       break;
@@ -171,6 +174,18 @@ export function needsDeepSearch(outcome: { status: string; lowConfidence?: boole
 /** Run the extended search and keep whichever result is better: a clear winner, or a list for the user to choose from. */
 export async function deepenGeocode(query: string, quick: GeocodeOutcome, options: GeocodeOptions): Promise<GeocodeOutcome> {
   if (process.env.GOOGLE_MAPS_API_KEY?.trim()) return quick;
+  if (googlePlacesConfigured() && googlePlacesAvailable() && !pastHardDeadline(options)) {
+    try {
+      const google = await geocodeGooglePlaces(query, true, options.hardDeadline ?? options.deadline);
+      if (google.status === "ok" && !google.lowConfidence) return google;
+      // Google found several far-apart matches: let the user choose instead of guessing with weaker sources.
+      if (google.status === "ambiguous") {
+        return quick.status === "ok" ? { ...google, candidates: mergeCandidates(google.candidates, quick.candidates) } : google;
+      }
+    } catch (error) {
+      console.error("google places deep lookup failed", error instanceof Error ? error.message : error);
+    }
+  }
   try {
     const deep = await deepSearch(query, options);
     if (deep.status === "ok") return deep;
@@ -352,7 +367,7 @@ function outcomeFromGazetteer(
 }
 
 export async function geocodeMany(addresses: string[], hint?: LatLng, hardDeadline?: number): Promise<GeocodeOutcome[]> {
-  if (process.env.GOOGLE_MAPS_API_KEY?.trim()) {
+  if (process.env.GOOGLE_MAPS_API_KEY?.trim() || googlePlacesAvailable()) {
     const results = new Array<GeocodeOutcome>(addresses.length);
     const queue = addresses.map((address, index) => ({ address, index }));
     const workers = Array.from({ length: Math.min(4, Math.max(1, addresses.length)) }, async () => {
@@ -556,6 +571,52 @@ async function nominatimSearch(query: string, hint?: LatLng, options?: { bounded
     label: item.display_name || query,
     importance: item.importance,
   }));
+}
+
+/** Turn Google Places results into an outcome. The label is Google's exact formatted address. */
+async function geocodeGooglePlaces(query: string, deep: boolean, deadline?: number): Promise<GeocodeOutcome> {
+  // Quick pass: one details call. If Google returned several candidates, mark the guess so the extended
+  // search (up to 3 details) can compare them; deep search details are then limited by the daily cap.
+  const found = await lookupGooglePlaces(query, { maxDetails: deep ? 3 : 1, pageSize: deep ? 5 : 3, deadline });
+  if (!found.used || !found.places.length) return empty("google");
+  const candidates: GeoCandidate[] = found.places.map((place: GooglePlace) => ({
+    lat: place.lat,
+    lng: place.lng,
+    label: place.label,
+    area: place.city,
+  }));
+  const [first] = candidates;
+  if (candidates.length > 1) {
+    const farApart = candidates.slice(1).some((other) => haversineKm(first, other) > 1);
+    if (farApart) {
+      return {
+        status: "ambiguous",
+        lat: null,
+        lng: null,
+        label: "",
+        candidates,
+        note: "נמצאו כמה מקומות מתאימים בגוגל. בחרו את הנכון.",
+        source: "google",
+      };
+    }
+  }
+  const several = !deep && (found.idCount ?? 1) > 1;
+  const named = namedSettlement(query);
+  const mismatch = several || Boolean(named && !labelHasSettlement(first.label, named) && !(first.area && labelHasSettlement(first.area, named)));
+  return {
+    status: "ok",
+    lat: first.lat,
+    lng: first.lng,
+    label: first.label,
+    candidates,
+    lowConfidence: mismatch || undefined,
+    note: mismatch
+      ? several && !(named && !labelHasSettlement(first.label, named))
+        ? "גוגל מצא כמה מקומות אפשריים. בדקו שזה המקום הנכון."
+        : `המקום שנמצא לא נמצא ב${named}. בדקו שזה המקום הנכון.`
+      : undefined,
+    source: "google",
+  };
 }
 
 async function geocodeGoogle(address: string): Promise<GeocodeOutcome> {

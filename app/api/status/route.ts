@@ -1,5 +1,6 @@
 import { passwordIsDefault } from "@/lib/auth";
 import { configuredVision, geocoderMode, routingMode } from "@/lib/providers";
+import { googlePlacesConfigured, googlePlacesUsage } from "@/lib/google-places";
 
 export async function GET() {
   const vision = configuredVision();
@@ -9,5 +10,8 @@ export async function GET() {
     geocoder: geocoderMode(),
     routing: routingMode(),
     passwordIsDefault: passwordIsDefault(),
+    googlePlacesConfigured: googlePlacesConfigured(),
+    googlePlacesDailyCap: googlePlacesUsage().cap,
+    googlePlacesRemainingToday: googlePlacesUsage().remaining,
   });
 }
